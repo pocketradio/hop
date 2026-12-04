@@ -8,7 +8,9 @@ import (
 	"time"
 
 	"github.com/abhi/hop/internal/crawler"
+	"github.com/abhi/hop/internal/frontier"
 	"github.com/abhi/hop/internal/store"
+	"github.com/redis/go-redis/v9"
 )
 
 type seeds []string
@@ -24,6 +26,7 @@ func main() {
 	var seedURLs seeds
 	var (
 		dsn         = flag.String("postgres-dsn", os.Getenv("HOP_POSTGRES_DSN"), "PostgreSQL connection string")
+		redisAddr   = flag.String("redis-addr", "localhost:6379", "Redis address")
 		rawDir      = flag.String("raw-dir", "data/raw", "directory for raw pages")
 		concurrency = flag.Int("concurrency", 8, "maximum concurrent fetches")
 		maxPages    = flag.Int("max-pages", 100, "maximum pages to crawl")
@@ -57,6 +60,24 @@ func main() {
 		logger.Error("ensure postgres schema", "error", err)
 		os.Exit(1)
 	}
+	redisClient := redis.NewClient(&redis.Options{Addr: *redisAddr})
+	defer redisClient.Close()
+	if err := redisClient.Ping(ctx).Err(); err != nil {
+		logger.Error("connect to redis", "error", err)
+		os.Exit(1)
+	}
+	frontierStore := frontier.New(redisClient, db, frontier.Config{
+		Prefix:             "hop",
+		QueueCapacity:      1000,
+		LeaseTTL:           30 * time.Second,
+		MaxURLLength:       2048,
+		MaxDepth:           *maxDepth,
+		MaxPathSegments:    15,
+		MaxQueryParameters: 10,
+		MaxRepeatedSegment: 2,
+		MaxPagesPerHost:    100000,
+		MaxPagesPerPattern: 10000,
+	})
 
 	raw := store.NewFileStore(*rawDir)
 	c := crawler.New(crawler.Config{
@@ -69,7 +90,7 @@ func main() {
 		UserAgent:   *userAgent,
 	}, db, raw, logger)
 
-	stats, err := c.Run(ctx, seedURLs)
+	stats, err := c.RunWithFrontier(ctx, frontierStore, seedURLs)
 	if err != nil {
 		logger.Error("crawl failed", "error", err)
 		os.Exit(1)
