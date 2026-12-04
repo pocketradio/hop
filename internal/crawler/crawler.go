@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math/rand"
 	"net/http"
 	"net/url"
 	"strings"
@@ -17,19 +18,28 @@ import (
 )
 
 type Config struct {
-	Concurrency int // controls how many pages can be fetched at once. that many number of GORs launched. later this can be changed or add more worker pods
-	MaxPages    int
-	MaxDepth    int
-	MinDelay    time.Duration
-	Timeout     time.Duration
-	MaxBody     int64
-	UserAgent   string
+	Concurrency     int // controls how many pages can be fetched at once. that many number of GORs launched. later this can be changed or add more worker pods
+	MaxPages        int
+	MaxDepth        int
+	MinDelay        time.Duration
+	Timeout         time.Duration
+	MaxBody         int64
+	UserAgent       string
+	RobotsTTL       time.Duration
+	DNSCacheTTL     time.Duration
+	MaxRetries      int
+	RetryBackoff    time.Duration
+	AllowPrivateIPs bool
 }
 
 type Stats struct {
-	Fetched    int
-	Failed     int
-	Discovered int
+	Fetched       int
+	Failed        int
+	Discovered    int
+	RobotsBlocked int
+	SSRFBlocked   int
+	DNSFailures   int
+	Retries       int
 }
 
 type item struct {
@@ -39,36 +49,68 @@ type item struct {
 }
 
 type result struct {
-	item  item
-	page  store.Page
-	links []*url.URL
-	err   error
-	body  []byte
-	when  time.Time
-	host  string
+	item    item
+	page    store.Page
+	links   []*url.URL
+	err     error
+	body    []byte
+	when    time.Time
+	host    string
+	delay   time.Duration
+	retries int
 }
 
 type Crawler struct {
-	cfg    Config
-	pages  store.PageStore
-	raw    *store.FileStore
-	log    *slog.Logger
-	client *http.Client
+	cfg        Config
+	pages      store.PageStore
+	raw        *store.FileStore
+	log        *slog.Logger
+	client     *http.Client
+	robots     *robotsChecker
+	validators store.ValidatorStore
 }
 
 func New(cfg Config, pages store.PageStore, raw *store.FileStore, logger *slog.Logger) *Crawler {
-	return &Crawler{
-		cfg: cfg, pages: pages, raw: raw, log: logger,
-		client: &http.Client{
-			Timeout: cfg.Timeout,
-			CheckRedirect: func(req *http.Request, via []*http.Request) error {
-				if len(via) >= 5 {
-					return http.ErrUseLastResponse
-				}
-				return nil
-			},
+	transport := newSafeTransport(cfg.DNSCacheTTL, cfg.AllowPrivateIPs)
+	client := &http.Client{
+		Timeout:   cfg.Timeout,
+		Transport: transport,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return http.ErrUseLastResponse
+			}
+			return nil
 		},
 	}
+	robotsClient := &http.Client{
+		Timeout:   cfg.Timeout,
+		Transport: transport,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return http.ErrUseLastResponse
+			}
+			return nil
+		},
+	}
+	c := &Crawler{cfg: cfg, pages: pages, raw: raw, log: logger, client: client}
+	if validators, ok := pages.(store.ValidatorStore); ok {
+		c.validators = validators
+	}
+	c.robots = newRobotsChecker(robotsClient, cfg.UserAgent, cfg.RobotsTTL)
+	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 5 {
+			return http.ErrUseLastResponse
+		}
+		allowed, err := c.robots.Allowed(req.Context(), req.URL)
+		if err != nil {
+			return err
+		}
+		if !allowed {
+			return errRobotsBlocked
+		}
+		return nil
+	}
+	return c
 }
 
 func (c *Crawler) Run(ctx context.Context, rawSeeds []string) (Stats, error) {
@@ -169,29 +211,57 @@ func nextReady(queue []item, readyAt map[string]time.Time, inFlight map[string]b
 func (c *Crawler) process(ctx context.Context, job item, host string) result {
 	when := time.Now()
 	page := store.Page{URL: job.url.String(), FetchedAt: when.Unix()}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, job.url.String(), nil)
-	if err != nil {
+	allowed, err := c.robots.Allowed(ctx, job.url)
+	if err != nil || !allowed {
+		if err == nil {
+			err = errRobotsBlocked
+		}
 		page.Err = err.Error()
-		return result{item: job, page: page, err: err, when: when, host: host}
+		return result{item: job, page: page, err: err, when: when, host: host, delay: c.cfg.MinDelay}
 	}
-	req.Header.Set("User-Agent", c.cfg.UserAgent)
-	resp, err := c.client.Do(req)
+	requestHeaders := make(http.Header)
+	if c.validators != nil {
+		validators, validatorErr := c.validators.LatestValidators(ctx, job.url.String())
+		if validatorErr != nil {
+			page.Err = validatorErr.Error()
+			return result{item: job, page: page, err: validatorErr, when: when, host: host, delay: c.cfg.MinDelay}
+		}
+		if validators.ETag != "" {
+			requestHeaders.Set("If-None-Match", validators.ETag)
+		}
+		if validators.LastModified != "" {
+			requestHeaders.Set("If-Modified-Since", validators.LastModified)
+		}
+	}
+	resp, retries, retryDelay, err := c.fetch(ctx, job.url, requestHeaders)
 	if err != nil {
 		page.Err = err.Error()
-		return result{item: job, page: page, err: err, when: when, host: host}
+		return result{item: job, page: page, err: err, when: when, host: host, delay: maxDuration(c.cfg.MinDelay, retryDelay), retries: retries}
 	}
 	defer resp.Body.Close()
 	page.Status = resp.StatusCode
 	page.ContentType = resp.Header.Get("Content-Type")
+	page.ETag = resp.Header.Get("ETag")
+	page.LastModified = resp.Header.Get("Last-Modified")
+	if resp.StatusCode == http.StatusNotModified {
+		if page.ETag == "" {
+			page.ETag = requestHeaders.Get("If-None-Match")
+		}
+		if page.LastModified == "" {
+			page.LastModified = requestHeaders.Get("If-Modified-Since")
+		}
+		page.BodyHash = ""
+		return result{item: job, page: page, when: when, host: host, delay: maxDuration(c.cfg.MinDelay, retryDelay), retries: retries}
+	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, c.cfg.MaxBody+1))
 	if err != nil {
 		page.Err = err.Error()
-		return result{item: job, page: page, err: err, when: when, host: host}
+		return result{item: job, page: page, err: err, when: when, host: host, delay: maxDuration(c.cfg.MinDelay, retryDelay), retries: retries}
 	}
 	if int64(len(body)) > c.cfg.MaxBody {
 		err = errors.New("response body exceeds limit")
 		page.Err = err.Error()
-		return result{item: job, page: page, err: err, when: when, host: host}
+		return result{item: job, page: page, err: err, when: when, host: host, delay: maxDuration(c.cfg.MinDelay, retryDelay), retries: retries}
 	}
 	hash := sha256.Sum256(body)
 	page.BodyHash = hex.EncodeToString(hash[:])
@@ -199,21 +269,97 @@ func (c *Crawler) process(ctx context.Context, job item, host string) result {
 		page.RawPath, err = c.raw.Save(ctx, job.url.String(), when, body)
 		if err != nil {
 			page.Err = err.Error()
-			return result{item: job, page: page, err: err, when: when, host: host}
+			return result{item: job, page: page, err: err, when: when, host: host, delay: maxDuration(c.cfg.MinDelay, retryDelay), retries: retries}
 		}
 	}
 	if !isHTML(page.ContentType) {
-		return result{item: job, page: page, when: when, host: host}
+		return result{item: job, page: page, when: when, host: host, delay: maxDuration(c.cfg.MinDelay, retryDelay), retries: retries}
 	}
 	doc, err := Parse(body, job.url)
 	if err != nil {
 		page.Err = err.Error()
-		return result{item: job, page: page, err: err, when: when, host: host}
+		return result{item: job, page: page, err: err, when: when, host: host, delay: maxDuration(c.cfg.MinDelay, retryDelay), retries: retries}
 	}
 	page.Title = doc.Title
 	page.TextLength = doc.TextLength
 	page.LinkCount = len(doc.Links)
-	return result{item: job, page: page, links: doc.Links, when: when, host: host}
+	return result{item: job, page: page, links: doc.Links, when: when, host: host, delay: maxDuration(c.cfg.MinDelay, retryDelay), retries: retries}
+}
+
+func (c *Crawler) fetch(ctx context.Context, target *url.URL, headers http.Header) (*http.Response, int, time.Duration, error) {
+	var lastDelay time.Duration
+	for attempt := 0; attempt <= c.cfg.MaxRetries; attempt++ {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, target.String(), nil)
+		if err != nil {
+			return nil, attempt, lastDelay, err
+		}
+		req.Header.Set("User-Agent", c.cfg.UserAgent)
+		for key, values := range headers {
+			for _, value := range values {
+				req.Header.Add(key, value)
+			}
+		}
+		resp, err := c.client.Do(req)
+		if err == nil && !retryableStatus(resp.StatusCode) {
+			return resp, attempt, lastDelay, nil
+		}
+		if resp != nil {
+			lastDelay = retryAfter(resp.Header.Get("Retry-After"))
+			resp.Body.Close()
+		}
+		if attempt == c.cfg.MaxRetries || (err != nil && !retryableError(err)) {
+			if err == nil {
+				err = fmt.Errorf("fetch returned retryable status after %d attempts", attempt+1)
+			}
+			return nil, attempt, lastDelay, err
+		}
+		if lastDelay <= 0 {
+			lastDelay = backoff(c.cfg.RetryBackoff, attempt)
+		}
+		if err := wait(ctx, lastDelay); err != nil {
+			return nil, attempt, lastDelay, err
+		}
+	}
+	return nil, c.cfg.MaxRetries, lastDelay, errors.New("fetch retries exhausted")
+}
+
+func retryableStatus(status int) bool {
+	return status == http.StatusTooManyRequests || status == http.StatusBadGateway || status == http.StatusServiceUnavailable || status == http.StatusGatewayTimeout
+}
+
+func retryableError(err error) bool {
+	return !errors.Is(err, errRobotsBlocked) && !errors.Is(err, errSSRFBlocked)
+}
+
+func backoff(base time.Duration, attempt int) time.Duration {
+	if base <= 0 {
+		base = time.Second
+	}
+	for i := 0; i < attempt; i++ {
+		if base > 30*time.Second/2 {
+			return 30 * time.Second
+		}
+		base *= 2
+	}
+	return base + time.Duration(rand.Int63n(int64(base/4)+1))
+}
+
+func wait(ctx context.Context, delay time.Duration) error {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+func maxDuration(a, b time.Duration) time.Duration {
+	if b > a {
+		return b
+	}
+	return a
 }
 
 func isHTML(contentType string) bool {
