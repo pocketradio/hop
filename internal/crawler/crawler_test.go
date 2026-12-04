@@ -33,7 +33,7 @@ func TestRunCrawlsLinksAndRespectsPageLimit(t *testing.T) {
 	defer server.Close()
 
 	pages := &memoryStore{}
-	c := New(Config{Concurrency: 2, MaxPages: 2, MaxDepth: 2, MinDelay: 0, Timeout: time.Second, MaxBody: 1024, UserAgent: "test"}, pages, nil, slog.Default())
+	c := New(Config{Concurrency: 2, MaxPages: 2, MaxDepth: 2, MinDelay: 0, Timeout: time.Second, MaxBody: 1024, UserAgent: "test", AllowPrivateIPs: true}, pages, nil, slog.Default())
 	stats, err := c.Run(context.Background(), []string{server.URL})
 	if err != nil {
 		t.Fatal(err)
