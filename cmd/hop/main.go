@@ -3,13 +3,18 @@ package main
 import (
 	"context"
 	"flag"
+	"fmt"
 	"log/slog"
 	"os"
+	"strings"
 	"time"
 
+	"github.com/abhi/hop/internal/admission"
+	"github.com/abhi/hop/internal/cluster"
 	"github.com/abhi/hop/internal/crawler"
 	"github.com/abhi/hop/internal/frontier"
 	"github.com/abhi/hop/internal/store"
+	"github.com/nats-io/nats.go"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -40,6 +45,10 @@ func main() {
 		maxRetries      = flag.Int("max-retries", 2, "maximum transient fetch retries")
 		retryBackoff    = flag.Duration("retry-backoff", time.Second, "base transient retry delay")
 		allowPrivateIPs = flag.Bool("allow-private-ips", false, "allow private and loopback addresses for local testing")
+		natsURL         = flag.String("nats-url", "", "NATS server URL; empty disables remote admission")
+		workerID        = flag.String("worker-id", defaultWorkerID(), "worker identity")
+		workers         = flag.String("workers", "", "comma-separated worker identities")
+		shardCount      = flag.Int("shard-count", 32, "number of logical host shards")
 	)
 	flag.Var(&seedURLs, "seed", "seed URL; repeat for multiple seeds")
 	flag.Parse()
@@ -53,6 +62,8 @@ func main() {
 		logger.Error("concurrency, max-pages, and max-body must be positive; max-depth and max-retries cannot be negative")
 		os.Exit(2)
 	}
+	workerList := splitWorkers(*workers)
+	routing := cluster.NewRouting(*workerID, *shardCount, workerList)
 
 	ctx := context.Background()
 	db, err := store.OpenPostgres(ctx, *dsn)
@@ -83,6 +94,35 @@ func main() {
 		MaxPagesPerHost:    100000,
 		MaxPagesPerPattern: 10000,
 	})
+	var natsConn *nats.Conn
+	var publisher *admission.JetStream
+	if *natsURL != "" {
+		natsConn, err = nats.Connect(*natsURL)
+		if err != nil {
+			logger.Error("connect to nats", "error", err)
+			os.Exit(1)
+		}
+		defer natsConn.Close()
+		publisher, err = admission.NewJetStream(natsConn, "HOP_ADMISSION", "hop.admission")
+		if err != nil {
+			logger.Error("create nats admission stream", "error", err)
+			os.Exit(1)
+		}
+	}
+	router := admission.NewRouter(routing, frontierStore, publisher)
+	if publisher != nil {
+		for _, shard := range router.OwnedShards() {
+			go func(shard int) {
+				err := publisher.Consume(ctx, shard, fmt.Sprintf("worker-%s-shard-%d", *workerID, shard), func(ctx context.Context, message admission.Message) error {
+					_, err := router.EnqueueLocal(ctx, message)
+					return err
+				})
+				if err != nil {
+					logger.Error("consume admission shard", "shard", shard, "error", err)
+				}
+			}(shard)
+		}
+	}
 
 	raw := store.NewFileStore(*rawDir)
 	c := crawler.New(crawler.Config{
@@ -100,10 +140,31 @@ func main() {
 		AllowPrivateIPs: *allowPrivateIPs,
 	}, db, raw, logger)
 
-	stats, err := c.RunWithFrontier(ctx, frontierStore, seedURLs)
+	stats, err := c.RunWithAdmission(ctx, frontierStore, router, seedURLs)
 	if err != nil {
 		logger.Error("crawl failed", "error", err)
 		os.Exit(1)
 	}
 	logger.Info("crawl complete", "fetched", stats.Fetched, "failed", stats.Failed, "discovered", stats.Discovered)
+}
+
+func defaultWorkerID() string {
+	host, err := os.Hostname()
+	if err != nil || host == "" {
+		return "worker-0"
+	}
+	return host
+}
+
+func splitWorkers(raw string) []string {
+	if raw == "" {
+		return nil
+	}
+	var workers []string
+	for _, worker := range strings.Split(raw, ",") {
+		if worker = strings.TrimSpace(worker); worker != "" {
+			workers = append(workers, worker)
+		}
+	}
+	return workers
 }
