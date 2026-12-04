@@ -11,13 +11,21 @@ import (
 )
 
 func (c *Crawler) RunWithFrontier(ctx context.Context, f *frontier.Frontier, rawSeeds []string) (Stats, error) {
+	return c.RunWithAdmission(ctx, f, f, rawSeeds)
+}
+
+type URLAdmission interface {
+	Enqueue(context.Context, string, int) (bool, error)
+}
+
+func (c *Crawler) RunWithAdmission(ctx context.Context, f *frontier.Frontier, admission URLAdmission, rawSeeds []string) (Stats, error) {
 	stats := Stats{}
 	for _, raw := range rawSeeds {
 		u, err := Normalize(raw, nil)
 		if err != nil {
 			return stats, fmt.Errorf("normalize seed %q: %w", raw, err)
 		}
-		added, err := f.Enqueue(ctx, u.String(), 0)
+		added, err := admission.Enqueue(ctx, u.String(), 0)
 		if err != nil {
 			return stats, err
 		}
@@ -98,7 +106,7 @@ func (c *Crawler) RunWithFrontier(ctx context.Context, f *frontier.Frontier, raw
 				if done.item.depth+1 > c.cfg.MaxDepth || stats.Discovered >= c.cfg.MaxPages {
 					break
 				}
-				added, err := f.Enqueue(ctx, link.String(), done.item.depth+1)
+				added, err := admission.Enqueue(ctx, link.String(), done.item.depth+1)
 				if err != nil {
 					return stats, err
 				}
