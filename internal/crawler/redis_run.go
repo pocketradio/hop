@@ -2,6 +2,7 @@ package crawler
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/url"
 	"time"
@@ -74,11 +75,21 @@ func (c *Crawler) RunWithFrontier(ctx context.Context, f *frontier.Frontier, raw
 			if err := c.pages.SavePage(ctx, done.page); err != nil {
 				return stats, err
 			}
-			if err := f.Ack(ctx, frontier.Job{URL: done.page.URL, Host: done.host, Item: fmt.Sprintf("%d|%s", done.item.depth, done.page.URL)}, done.err == nil, c.cfg.MinDelay); err != nil {
+			if err := f.Ack(ctx, frontier.Job{URL: done.page.URL, Host: done.host, Item: fmt.Sprintf("%d|%s", done.item.depth, done.page.URL)}, done.err == nil, done.delay); err != nil {
 				return stats, err
 			}
+			stats.Retries += done.retries
 			if done.err != nil {
 				stats.Failed++
+				if errors.Is(done.err, errRobotsBlocked) {
+					stats.RobotsBlocked++
+				}
+				if errors.Is(done.err, errSSRFBlocked) {
+					stats.SSRFBlocked++
+				}
+				if errors.Is(done.err, errDNSFailure) {
+					stats.DNSFailures++
+				}
 				c.log.Warn("fetch failed", "url", done.page.URL, "error", done.err)
 				continue
 			}
