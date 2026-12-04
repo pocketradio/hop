@@ -18,3 +18,17 @@ type Page struct {
 type PageStore interface {
 	SavePage(context.Context, Page) error
 }
+
+type URLRecord struct {
+	URL   string
+	Depth int
+	Host  string
+}
+
+type URLStore interface {
+	RecordURL(context.Context, URLRecord) (bool, error)
+	MarkURL(context.Context, string, string) error
+	SavePendingURL(context.Context, URLRecord) error
+	QueuedURLs(context.Context, int) ([]URLRecord, error)
+	TakePendingURLs(context.Context, string, int) ([]URLRecord, error)
+}
