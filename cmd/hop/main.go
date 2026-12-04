@@ -25,16 +25,21 @@ func (s *seeds) Set(value string) error {
 func main() {
 	var seedURLs seeds
 	var (
-		dsn         = flag.String("postgres-dsn", os.Getenv("HOP_POSTGRES_DSN"), "PostgreSQL connection string")
-		redisAddr   = flag.String("redis-addr", "localhost:6379", "Redis address")
-		rawDir      = flag.String("raw-dir", "data/raw", "directory for raw pages")
-		concurrency = flag.Int("concurrency", 8, "maximum concurrent fetches")
-		maxPages    = flag.Int("max-pages", 100, "maximum pages to crawl")
-		maxDepth    = flag.Int("max-depth", 10, "maximum link depth")
-		minDelay    = flag.Duration("min-delay", time.Second, "minimum delay between requests to one host")
-		timeout     = flag.Duration("timeout", 15*time.Second, "request timeout")
-		maxBody     = flag.Int64("max-body", 10<<20, "maximum response body size")
-		userAgent   = flag.String("user-agent", "Hop/0.1 (+https://github.com/abhi/hop)", "crawler user agent")
+		dsn             = flag.String("postgres-dsn", os.Getenv("HOP_POSTGRES_DSN"), "PostgreSQL connection string")
+		redisAddr       = flag.String("redis-addr", "localhost:6379", "Redis address")
+		rawDir          = flag.String("raw-dir", "data/raw", "directory for raw pages")
+		concurrency     = flag.Int("concurrency", 8, "maximum concurrent fetches")
+		maxPages        = flag.Int("max-pages", 100, "maximum pages to crawl")
+		maxDepth        = flag.Int("max-depth", 10, "maximum link depth")
+		minDelay        = flag.Duration("min-delay", time.Second, "minimum delay between requests to one host")
+		timeout         = flag.Duration("timeout", 15*time.Second, "request timeout")
+		maxBody         = flag.Int64("max-body", 10<<20, "maximum response body size")
+		userAgent       = flag.String("user-agent", "Hop/0.1 (+https://github.com/abhi/hop)", "crawler user agent")
+		robotsTTL       = flag.Duration("robots-ttl", 10*time.Minute, "robots.txt cache duration")
+		dnsCacheTTL     = flag.Duration("dns-cache-ttl", time.Minute, "DNS cache duration")
+		maxRetries      = flag.Int("max-retries", 2, "maximum transient fetch retries")
+		retryBackoff    = flag.Duration("retry-backoff", time.Second, "base transient retry delay")
+		allowPrivateIPs = flag.Bool("allow-private-ips", false, "allow private and loopback addresses for local testing")
 	)
 	flag.Var(&seedURLs, "seed", "seed URL; repeat for multiple seeds")
 	flag.Parse()
@@ -44,8 +49,8 @@ func main() {
 		logger.Error("postgres-dsn and at least one seed are required")
 		os.Exit(2)
 	}
-	if *concurrency < 1 || *maxPages < 1 || *maxDepth < 0 || *maxBody < 1 {
-		logger.Error("concurrency, max-pages, and max-body must be positive; max-depth cannot be negative")
+	if *concurrency < 1 || *maxPages < 1 || *maxDepth < 0 || *maxBody < 1 || *maxRetries < 0 || *retryBackoff < 0 {
+		logger.Error("concurrency, max-pages, and max-body must be positive; max-depth and max-retries cannot be negative")
 		os.Exit(2)
 	}
 
@@ -81,13 +86,18 @@ func main() {
 
 	raw := store.NewFileStore(*rawDir)
 	c := crawler.New(crawler.Config{
-		Concurrency: *concurrency,
-		MaxPages:    *maxPages,
-		MaxDepth:    *maxDepth,
-		MinDelay:    *minDelay,
-		Timeout:     *timeout,
-		MaxBody:     *maxBody,
-		UserAgent:   *userAgent,
+		Concurrency:     *concurrency,
+		MaxPages:        *maxPages,
+		MaxDepth:        *maxDepth,
+		MinDelay:        *minDelay,
+		Timeout:         *timeout,
+		MaxBody:         *maxBody,
+		UserAgent:       *userAgent,
+		RobotsTTL:       *robotsTTL,
+		DNSCacheTTL:     *dnsCacheTTL,
+		MaxRetries:      *maxRetries,
+		RetryBackoff:    *retryBackoff,
+		AllowPrivateIPs: *allowPrivateIPs,
 	}, db, raw, logger)
 
 	stats, err := c.RunWithFrontier(ctx, frontierStore, seedURLs)
