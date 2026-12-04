@@ -1,0 +1,101 @@
+package crawler
+
+import (
+	"context"
+	"fmt"
+	"net/url"
+	"time"
+
+	"github.com/abhi/hop/internal/frontier"
+)
+
+func (c *Crawler) RunWithFrontier(ctx context.Context, f *frontier.Frontier, rawSeeds []string) (Stats, error) {
+	stats := Stats{}
+	for _, raw := range rawSeeds {
+		u, err := Normalize(raw, nil)
+		if err != nil {
+			return stats, fmt.Errorf("normalize seed %q: %w", raw, err)
+		}
+		added, err := f.Enqueue(ctx, u.String(), 0)
+		if err != nil {
+			return stats, err
+		}
+		if added {
+			stats.Discovered++
+		}
+	}
+
+	if _, err := f.RecoverExpired(ctx); err != nil {
+		return stats, err
+	}
+	results := make(chan result, c.cfg.Concurrency)
+	active := 0
+	processed := 0
+	for processed < c.cfg.MaxPages {
+		for active < c.cfg.Concurrency && processed+active < c.cfg.MaxPages {
+			job, ok, err := f.Lease(ctx)
+			if err != nil {
+				return stats, err
+			}
+			if !ok {
+				break
+			}
+			u, err := url.Parse(job.URL)
+			if err != nil {
+				return stats, err
+			}
+			jobURL := u
+			jobDepth := job.Depth
+			jobHost := job.Host
+			active++
+			go func() {
+				results <- c.process(ctx, item{url: jobURL, depth: jobDepth}, jobHost)
+			}()
+		}
+
+		if active == 0 {
+			hasWork, err := f.HasWork(ctx)
+			if err != nil {
+				return stats, err
+			}
+			if !hasWork {
+				break
+			}
+			time.Sleep(25 * time.Millisecond)
+			continue
+		}
+
+		select {
+		case <-ctx.Done():
+			return stats, ctx.Err()
+		case done := <-results:
+			active--
+			processed++
+			if err := c.pages.SavePage(ctx, done.page); err != nil {
+				return stats, err
+			}
+			if err := f.Ack(ctx, frontier.Job{URL: done.page.URL, Host: done.host, Item: fmt.Sprintf("%d|%s", done.item.depth, done.page.URL)}, done.err == nil, c.cfg.MinDelay); err != nil {
+				return stats, err
+			}
+			if done.err != nil {
+				stats.Failed++
+				c.log.Warn("fetch failed", "url", done.page.URL, "error", done.err)
+				continue
+			}
+			stats.Fetched++
+			for _, link := range done.links {
+				if done.item.depth+1 > c.cfg.MaxDepth || stats.Discovered >= c.cfg.MaxPages {
+					break
+				}
+				added, err := f.Enqueue(ctx, link.String(), done.item.depth+1)
+				if err != nil {
+					return stats, err
+				}
+				if added {
+					stats.Discovered++
+				}
+			}
+		}
+	}
+	return stats, nil
+}
