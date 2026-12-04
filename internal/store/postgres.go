@@ -34,6 +34,8 @@ CREATE TABLE IF NOT EXISTS pages (
     fetched_at TIMESTAMPTZ NOT NULL,
     status INTEGER NOT NULL,
     content_type TEXT NOT NULL,
+    etag TEXT NOT NULL DEFAULT '',
+    last_modified TEXT NOT NULL DEFAULT '',
     body_hash TEXT NOT NULL,
     raw_path TEXT NOT NULL,
     title TEXT NOT NULL,
@@ -41,6 +43,9 @@ CREATE TABLE IF NOT EXISTS pages (
     link_count INTEGER NOT NULL,
     error TEXT NOT NULL
 );
+
+ALTER TABLE pages ADD COLUMN IF NOT EXISTS etag TEXT NOT NULL DEFAULT '';
+ALTER TABLE pages ADD COLUMN IF NOT EXISTS last_modified TEXT NOT NULL DEFAULT '';
 
 CREATE TABLE IF NOT EXISTS discovered_urls (
     url TEXT PRIMARY KEY,
@@ -146,11 +151,23 @@ func (p *Postgres) TakePendingURLs(ctx context.Context, host string, limit int) 
 	return records, nil
 }
 
+func (p *Postgres) LatestValidators(ctx context.Context, rawURL string) (Validators, error) {
+	var validators Validators
+	err := p.db.QueryRowContext(ctx, `SELECT etag, last_modified FROM pages WHERE url = $1 ORDER BY fetched_at DESC, id DESC LIMIT 1`, rawURL).Scan(&validators.ETag, &validators.LastModified)
+	if err == sql.ErrNoRows {
+		return validators, nil
+	}
+	if err != nil {
+		return Validators{}, fmt.Errorf("read page validators: %w", err)
+	}
+	return validators, nil
+}
+
 func (p *Postgres) SavePage(ctx context.Context, page Page) error {
 	const query = `
-INSERT INTO pages (url, fetched_at, status, content_type, body_hash, raw_path, title, text_length, link_count, error)
-VALUES ($1, to_timestamp($2), $3, $4, $5, $6, $7, $8, $9, $10);`
-	if _, err := p.db.ExecContext(ctx, query, page.URL, page.FetchedAt, page.Status, page.ContentType, page.BodyHash, page.RawPath, page.Title, page.TextLength, page.LinkCount, page.Err); err != nil {
+INSERT INTO pages (url, fetched_at, status, content_type, etag, last_modified, body_hash, raw_path, title, text_length, link_count, error)
+VALUES ($1, to_timestamp($2), $3, $4, $5, $6, $7, $8, $9, $10, $11, $12);`
+	if _, err := p.db.ExecContext(ctx, query, page.URL, page.FetchedAt, page.Status, page.ContentType, page.ETag, page.LastModified, page.BodyHash, page.RawPath, page.Title, page.TextLength, page.LinkCount, page.Err); err != nil {
 		return fmt.Errorf("save page: %w", err)
 	}
 	return nil
