@@ -1,0 +1,14 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: hop
+      POSTGRES_PASSWORD: hop
+      POSTGRES_DB: hop
+    ports:
+      - "5432:5432"
+    volumes:
+      - hop-postgres:/var/lib/postgresql/data
+
+volumes:
+  hop-postgres:
