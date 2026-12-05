@@ -40,6 +40,12 @@ func (s *memoryURLStore) MarkURL(_ context.Context, rawURL, status string) error
 	return nil
 }
 
+func (s *memoryURLStore) URLStatus(_ context.Context, rawURL string) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.status[rawURL], nil
+}
+
 func (s *memoryURLStore) SavePendingURL(_ context.Context, record store.URLRecord) error {
 	return nil
 }
@@ -159,5 +165,63 @@ func TestRedisFrontierIntegration(t *testing.T) {
 	recovered, ok, err := frontier.Lease(ctx)
 	if err != nil || !ok || recovered.URL != leased.URL {
 		t.Fatalf("recovered lease: %+v %v %v", recovered, ok, err)
+	}
+}
+
+func TestRedisFrontierShardOwnership(t *testing.T) {
+	addr := os.Getenv("HOP_REDIS_ADDR")
+	if addr == "" {
+		t.Skip("set HOP_REDIS_ADDR to run Redis integration tests")
+	}
+	ctx := context.Background()
+	client := redis.NewClient(&redis.Options{Addr: addr})
+	if err := client.Ping(ctx).Err(); err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	shard := func(host string) int {
+		if host == "b.example.com" {
+			return 1
+		}
+		return 0
+	}
+	base := Config{
+		Prefix:             "hop:shards:" + time.Now().Format("150405.000000000"),
+		QueueCapacity:      10,
+		LeaseTTL:           time.Second,
+		MaxURLLength:       2048,
+		MaxDepth:           5,
+		MaxPathSegments:    15,
+		MaxQueryParameters: 10,
+		MaxRepeatedSegment: 2,
+		MaxPagesPerHost:    100,
+		MaxPagesPerPattern: 100,
+		Shard:              shard,
+	}
+	worker0Config := base
+	worker0Config.OwnedShards = []int{0}
+	worker1Config := base
+	worker1Config.OwnedShards = []int{1}
+	urls := newMemoryURLStore()
+	worker0 := New(client, urls, worker0Config)
+	worker1 := New(client, urls, worker1Config)
+	for _, rawURL := range []string{"https://a.example.com/page", "https://b.example.com/page"} {
+		if ok, err := worker0.Enqueue(ctx, rawURL, 0); err != nil || !ok {
+			t.Fatalf("enqueue %s: %v %v", rawURL, ok, err)
+		}
+	}
+	job0, ok, err := worker0.Lease(ctx)
+	if err != nil || !ok || job0.Host != "a.example.com" {
+		t.Fatalf("worker 0 lease: %+v %v %v", job0, ok, err)
+	}
+	if _, ok, err := worker0.Lease(ctx); err != nil || ok {
+		t.Fatalf("worker 0 leased an unowned host: %v %v", ok, err)
+	}
+	job1, ok, err := worker1.Lease(ctx)
+	if err != nil || !ok || job1.Host != "b.example.com" {
+		t.Fatalf("worker 1 lease: %+v %v %v", job1, ok, err)
+	}
+	if job0.Item == job1.Item {
+		t.Fatal("workers leased the same item")
 	}
 }
