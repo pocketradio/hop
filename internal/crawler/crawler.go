@@ -16,10 +16,12 @@ import (
 
 	"github.com/abhi/hop/internal/dedupe"
 	"github.com/abhi/hop/internal/metrics"
+	"github.com/abhi/hop/internal/runctx"
 	"github.com/abhi/hop/internal/store"
 )
 
 type Config struct {
+	RunID              string
 	Concurrency        int // controls how many pages can be fetched at once. that many number of GORs launched. later this can be changed or add more worker pods
 	ParserConcurrency  int
 	FetchQueueCapacity int
@@ -129,6 +131,7 @@ func New(cfg Config, pages store.PageStore, raw *store.FileStore, logger *slog.L
 }
 
 func (c *Crawler) Run(ctx context.Context, rawSeeds []string) (Stats, error) {
+	ctx = runctx.WithID(ctx, c.cfg.RunID)
 	seen := make(map[string]struct{})
 	queued := make([]item, 0, len(rawSeeds))
 	var seq uint64
@@ -226,6 +229,13 @@ func nextReady(queue []item, readyAt map[string]time.Time, inFlight map[string]b
 func (c *Crawler) process(ctx context.Context, job item, host string) result {
 	done := c.fetchPage(ctx, job, host)
 	return c.parseFetched(done)
+}
+
+func deliveryKey(messageURL, leaseID string) string {
+	if messageURL != "" {
+		return messageURL
+	}
+	return leaseID
 }
 
 func (c *Crawler) fetchPage(ctx context.Context, job item, host string) result {

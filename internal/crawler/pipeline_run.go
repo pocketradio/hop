@@ -10,6 +10,7 @@ import (
 
 	"github.com/abhi/hop/internal/frontier"
 	"github.com/abhi/hop/internal/pipeline"
+	"github.com/abhi/hop/internal/runctx"
 )
 
 type pipelineResult struct {
@@ -24,6 +25,7 @@ type fetchEvent struct {
 }
 
 func (c *Crawler) RunWithPipeline(ctx context.Context, f *frontier.Frontier, admission URLAdmission, stream *pipeline.JetStream, durable string, rawSeeds []string) (Stats, error) {
+	ctx = runctx.WithID(ctx, c.cfg.RunID)
 	stats := Stats{}
 	for _, raw := range rawSeeds {
 		u, err := Normalize(raw, nil)
@@ -65,10 +67,7 @@ func (c *Crawler) RunWithPipeline(ctx context.Context, f *frontier.Frontier, adm
 	completed := sync.Map{}
 	go func() {
 		err := stream.Consume(runCtx, durable, parserConcurrency, func(ctx context.Context, message pipeline.FetchResult) error {
-			key := message.LeaseID
-			if key == "" {
-				key = message.URL
-			}
+			key := deliveryKey(message.URL, message.LeaseID)
 			if _, loaded := completed.LoadOrStore(key, struct{}{}); loaded {
 				return nil
 			}
@@ -203,7 +202,7 @@ func (c *Crawler) RunWithPipeline(ctx context.Context, f *frontier.Frontier, adm
 
 func (c *Crawler) fetchMessage(done result) pipeline.FetchResult {
 	message := pipeline.FetchResult{
-		URL: done.page.URL, Host: done.host, Depth: done.item.depth, LeaseID: done.item.leaseID,
+		RunID: c.cfg.RunID, URL: done.page.URL, Host: done.host, Depth: done.item.depth, LeaseID: done.item.leaseID,
 		Page: done.page, Body: done.body, DelayNanos: done.delay.Nanoseconds(), Retries: done.retries,
 	}
 	if done.err != nil {

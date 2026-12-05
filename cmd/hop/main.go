@@ -17,6 +17,7 @@ import (
 	"github.com/abhi/hop/internal/frontier"
 	"github.com/abhi/hop/internal/metrics"
 	"github.com/abhi/hop/internal/pipeline"
+	"github.com/abhi/hop/internal/runctx"
 	"github.com/abhi/hop/internal/store"
 	"github.com/nats-io/nats.go"
 	"github.com/redis/go-redis/v9"
@@ -60,11 +61,17 @@ func main() {
 		recrawlAfter       = flag.Duration("recrawl-after", 0, "schedule pages older than this duration for recrawling")
 		stayAlive          = flag.Bool("stay-alive", false, "keep the worker process alive after the crawl is drained")
 		drainWait          = flag.Duration("drain-wait", 2*time.Second, "grace period for late distributed admissions after local idle")
+		runID              = flag.String("run-id", "", "logical crawl run identity; generated when empty")
 	)
 	flag.Var(&seedURLs, "seed", "seed URL; repeat for multiple seeds")
 	flag.Parse()
 
-	crawlID := fmt.Sprintf("%d", time.Now().UnixNano())
+	crawlID := *runID
+	if crawlID == "" {
+		crawlID = fmt.Sprintf("%d", time.Now().UnixNano())
+	}
+	crawlID = strings.NewReplacer("/", "-", ":", "-", " ", "-").Replace(crawlID)
+	*redisPrefix = *redisPrefix + ":" + crawlID
 	logger := slog.New(slog.NewTextHandler(os.Stdout, nil)).With("crawl_id", crawlID, "worker_id", *workerID, "shard_count", *shardCount)
 	if *dsn == "" || (len(seedURLs) == 0 && !*stayAlive) {
 		logger.Error("postgres-dsn and at least one seed are required unless stay-alive is enabled")
@@ -80,19 +87,20 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	db, err := store.OpenPostgres(ctx, *dsn)
+	runCtx := runctx.WithID(ctx, crawlID)
+	db, err := store.OpenPostgres(runCtx, *dsn)
 	if err != nil {
 		logger.Error("open postgres", "error", err)
 		os.Exit(1)
 	}
 	defer db.Close()
-	if err := db.EnsureSchema(ctx); err != nil {
+	if err := db.EnsureSchema(runCtx); err != nil {
 		logger.Error("ensure postgres schema", "error", err)
 		os.Exit(1)
 	}
 	redisClient := redis.NewClient(&redis.Options{Addr: *redisAddr})
 	defer redisClient.Close()
-	if err := redisClient.Ping(ctx).Err(); err != nil {
+	if err := redisClient.Ping(runCtx).Err(); err != nil {
 		logger.Error("connect to redis", "error", err)
 		os.Exit(1)
 	}
@@ -111,12 +119,12 @@ func main() {
 		OwnedShards:        routing.OwnedShards(),
 	})
 	if *recrawlAfter > 0 {
-		scheduled, err := db.ScheduleStalePages(ctx, int64(recrawlAfter.Seconds()), *maxPages)
+		scheduled, err := db.ScheduleStalePages(runCtx, int64(recrawlAfter.Seconds()), *maxPages)
 		if err != nil {
 			logger.Error("schedule recrawls", "error", err)
 			os.Exit(1)
 		}
-		requeued, err := frontierStore.RequeueDueRecrawls(ctx, *maxPages)
+		requeued, err := frontierStore.RequeueDueRecrawls(runCtx, *maxPages)
 		if err != nil {
 			logger.Error("requeue recrawls", "error", err)
 			os.Exit(1)
@@ -124,7 +132,7 @@ func main() {
 		logger.Info("recrawls scheduled", "scheduled", scheduled, "requeued", requeued)
 	}
 	if len(seedURLs) == 0 {
-		rebuilt, err := frontierStore.Rebuild(ctx, *maxPages)
+		rebuilt, err := frontierStore.Rebuild(runCtx, *maxPages)
 		if err != nil {
 			logger.Error("rebuild queued frontier", "error", err)
 			os.Exit(1)
@@ -143,12 +151,12 @@ func main() {
 			os.Exit(1)
 		}
 		defer natsConn.Close()
-		publisher, err = admission.NewJetStream(natsConn, "HOP_ADMISSION", "hop.admission")
+		publisher, err = admission.NewJetStream(natsConn, "HOP_ADMISSION", "hop.admission", crawlID)
 		if err != nil {
 			logger.Error("create nats admission stream", "error", err)
 			os.Exit(1)
 		}
-		fetchPipeline, err = pipeline.NewJetStream(natsConn, "HOP_FETCH_PARSE_"+*workerID, "hop.fetch.results."+*workerID)
+		fetchPipeline, err = pipeline.NewJetStream(natsConn, "HOP_FETCH_PARSE_"+*workerID, "hop.fetch.results."+*workerID, crawlID)
 		if err != nil {
 			logger.Error("create fetch parse stream", "error", err)
 			os.Exit(1)
@@ -158,7 +166,7 @@ func main() {
 	if publisher != nil {
 		for _, shard := range router.OwnedShards() {
 			go func(shard int) {
-				err := publisher.Consume(ctx, shard, fmt.Sprintf("worker-%s-shard-%d", *workerID, shard), func(ctx context.Context, message admission.Message) error {
+				err := publisher.Consume(runCtx, shard, fmt.Sprintf("worker-%s-shard-%d", *workerID, shard), func(ctx context.Context, message admission.Message) error {
 					_, err := router.EnqueueLocal(ctx, message)
 					return err
 				})
@@ -177,6 +185,7 @@ func main() {
 	}
 	c := crawler.New(crawler.Config{
 		Concurrency:        *concurrency,
+		RunID:              crawlID,
 		ParserConcurrency:  *parserConcurrency,
 		FetchQueueCapacity: *fetchQueueCapacity,
 		MaxPages:           *maxPages,
@@ -197,9 +206,9 @@ func main() {
 
 	var stats crawler.Stats
 	if fetchPipeline != nil {
-		stats, err = c.RunWithPipeline(ctx, frontierStore, router, fetchPipeline, "parser", seedURLs)
+		stats, err = c.RunWithPipeline(runCtx, frontierStore, router, fetchPipeline, "parser", seedURLs)
 	} else {
-		stats, err = c.RunWithAdmission(ctx, frontierStore, router, seedURLs)
+		stats, err = c.RunWithAdmission(runCtx, frontierStore, router, seedURLs)
 	}
 	if err != nil {
 		logger.Error("crawl failed", "error", err)

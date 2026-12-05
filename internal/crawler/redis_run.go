@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/abhi/hop/internal/frontier"
+	"github.com/abhi/hop/internal/runctx"
 )
 
 func (c *Crawler) RunWithFrontier(ctx context.Context, f *frontier.Frontier, rawSeeds []string) (Stats, error) {
@@ -19,6 +20,7 @@ type URLAdmission interface {
 }
 
 func (c *Crawler) RunWithAdmission(ctx context.Context, f *frontier.Frontier, admission URLAdmission, rawSeeds []string) (Stats, error) {
+	ctx = runctx.WithID(ctx, c.cfg.RunID)
 	stats := Stats{}
 	for _, raw := range rawSeeds {
 		u, err := Normalize(raw, nil)
