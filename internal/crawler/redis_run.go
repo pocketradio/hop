@@ -31,6 +31,9 @@ func (c *Crawler) RunWithAdmission(ctx context.Context, f *frontier.Frontier, ad
 		}
 		if added {
 			stats.Discovered++
+			if c.metrics != nil {
+				c.metrics.Discovered.Inc()
+			}
 		}
 	}
 
@@ -56,9 +59,10 @@ func (c *Crawler) RunWithAdmission(ctx context.Context, f *frontier.Frontier, ad
 			jobURL := u
 			jobDepth := job.Depth
 			jobHost := job.Host
+			leaseID := job.Item
 			active++
 			go func() {
-				results <- c.process(ctx, item{url: jobURL, depth: jobDepth}, jobHost)
+				results <- c.process(ctx, item{url: jobURL, depth: jobDepth, leaseID: leaseID}, jobHost)
 			}()
 		}
 
@@ -85,6 +89,14 @@ func (c *Crawler) RunWithAdmission(ctx context.Context, f *frontier.Frontier, ad
 			}
 			if err := f.Ack(ctx, frontier.Job{URL: done.page.URL, Host: done.host, Item: fmt.Sprintf("%d|%s", done.item.depth, done.page.URL)}, done.err == nil, done.delay); err != nil {
 				return stats, err
+			}
+			c.recordOutcome(done)
+			if c.metrics != nil {
+				ready, inflight, err := f.Snapshot(ctx)
+				if err != nil {
+					return stats, err
+				}
+				c.metrics.ObserveFrontier(ready, inflight)
 			}
 			stats.Retries += done.retries
 			if done.page.DuplicateOf != "" {
@@ -118,6 +130,9 @@ func (c *Crawler) RunWithAdmission(ctx context.Context, f *frontier.Frontier, ad
 				}
 				if added {
 					stats.Discovered++
+					if c.metrics != nil {
+						c.metrics.Discovered.Inc()
+					}
 				}
 			}
 		}

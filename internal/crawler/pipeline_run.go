@@ -35,6 +35,9 @@ func (c *Crawler) RunWithPipeline(ctx context.Context, f *frontier.Frontier, adm
 		}
 		if added {
 			stats.Discovered++
+			if c.metrics != nil {
+				c.metrics.Discovered.Inc()
+			}
 		}
 	}
 	if _, err := f.RecoverExpired(ctx); err != nil {
@@ -102,7 +105,7 @@ func (c *Crawler) RunWithPipeline(ctx context.Context, f *frontier.Frontier, adm
 			fetching++
 			inFlight++
 			go func(job frontier.Job, target *url.URL) {
-				fetched := c.fetchPage(runCtx, item{url: target, depth: job.Depth}, job.Host)
+				fetched := c.fetchPage(runCtx, item{url: target, depth: job.Depth, leaseID: job.Item}, job.Host)
 				event := fetchEvent{result: fetched, published: true}
 				message := c.fetchMessage(fetched)
 				if err := stream.Publish(runCtx, message); err != nil {
@@ -132,6 +135,13 @@ func (c *Crawler) RunWithPipeline(ctx context.Context, f *frontier.Frontier, adm
 			return stats, err
 		case event := <-fetches:
 			fetching--
+			if c.metrics != nil {
+				ready, inflight, err := f.Snapshot(ctx)
+				if err != nil {
+					return stats, err
+				}
+				c.metrics.ObserveFrontier(ready, inflight)
+			}
 			if !event.published {
 				if err := c.finishPipelineResult(ctx, f, admission, event.result, &stats); err != nil {
 					return stats, err
@@ -199,6 +209,7 @@ func (c *Crawler) finishPipelineResult(ctx context.Context, f *frontier.Frontier
 	if err := f.Ack(ctx, frontier.Job{URL: done.page.URL, Host: done.host, Item: fmt.Sprintf("%d|%s", done.item.depth, done.page.URL)}, done.err == nil, done.delay); err != nil {
 		return err
 	}
+	c.recordOutcome(done)
 	stats.Retries += done.retries
 	if done.page.DuplicateOf != "" {
 		stats.Duplicates++
@@ -231,6 +242,9 @@ func (c *Crawler) finishPipelineResult(ctx context.Context, f *frontier.Frontier
 		}
 		if added {
 			stats.Discovered++
+			if c.metrics != nil {
+				c.metrics.Discovered.Inc()
+			}
 		}
 	}
 	return nil

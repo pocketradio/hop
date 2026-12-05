@@ -322,6 +322,15 @@ func (f *Frontier) HasWork(ctx context.Context) (bool, error) {
 	return count > 0, err
 }
 
+func (f *Frontier) Snapshot(ctx context.Context) (ready, inflight int64, err error) {
+	ready, err = f.redis.ZCard(ctx, f.key("ready")).Result()
+	if err != nil {
+		return 0, 0, err
+	}
+	inflight, err = f.redis.ZCard(ctx, f.key("inflight")).Result()
+	return ready, inflight, err
+}
+
 func validate(rawURL string, depth int, cfg Config) (*url.URL, string, error) {
 	if len(rawURL) > cfg.MaxURLLength || depth > cfg.MaxDepth {
 		return nil, "", ErrRejected
