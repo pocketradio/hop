@@ -1,0 +1,31 @@
+{
+  "title": "Hop crawler",
+  "schemaVersion": 39,
+  "refresh": "5s",
+  "time": {"from": "now-15m", "to": "now"},
+  "panels": [
+    {"type": "stat", "title": "Pages / second", "gridPos": {"h": 4, "w": 6, "x": 0, "y": 0}, "targets": [{"expr": "rate(hop_pages_fetched_total[1m])", "legendFormat": "pages/s"}]},
+    {"type": "stat", "title": "Active fetches", "gridPos": {"h": 4, "w": 6, "x": 6, "y": 0}, "targets": [{"expr": "hop_active_fetches", "legendFormat": "fetches"}]},
+    {"type": "stat", "title": "Ready URLs", "gridPos": {"h": 4, "w": 6, "x": 12, "y": 0}, "targets": [{"expr": "hop_ready_urls", "legendFormat": "ready"}]},
+    {"type": "stat", "title": "Inflight URLs", "gridPos": {"h": 4, "w": 6, "x": 18, "y": 0}, "targets": [{"expr": "hop_inflight_urls", "legendFormat": "inflight"}]},
+    {"type": "timeseries", "title": "Fetch and parse latency", "gridPos": {"h": 8, "w": 12, "x": 0, "y": 4}, "targets": [
+      {"expr": "histogram_quantile(0.95, rate(hop_fetch_duration_seconds_bucket[5m]))", "legendFormat": "fetch p95"},
+      {"expr": "histogram_quantile(0.95, rate(hop_parse_duration_seconds_bucket[5m]))", "legendFormat": "parse p95"}
+    ]},
+    {"type": "timeseries", "title": "Failures and retries", "gridPos": {"h": 8, "w": 12, "x": 12, "y": 4}, "targets": [
+      {"expr": "rate(hop_pages_failed_total[5m])", "legendFormat": "failed"},
+      {"expr": "rate(hop_fetch_retries_total[5m])", "legendFormat": "retries"},
+      {"expr": "rate(hop_robots_blocked_total[5m])", "legendFormat": "robots"},
+      {"expr": "rate(hop_ssrf_blocked_total[5m])", "legendFormat": "ssrf"},
+      {"expr": "rate(hop_dns_failures_total[5m])", "legendFormat": "dns"}
+    ]},
+    {"type": "timeseries", "title": "Duplicates", "gridPos": {"h": 8, "w": 12, "x": 0, "y": 12}, "targets": [
+      {"expr": "rate(hop_duplicate_pages_total[5m])", "legendFormat": "exact"},
+      {"expr": "rate(hop_near_duplicate_pages_total[5m])", "legendFormat": "near"}
+    ]},
+    {"type": "timeseries", "title": "Worker utilization", "gridPos": {"h": 8, "w": 12, "x": 12, "y": 12}, "targets": [
+      {"expr": "hop_active_fetches", "legendFormat": "active fetches"},
+      {"expr": "hop_active_parsers", "legendFormat": "active parsers"}
+    ]}
+  ]
+}
