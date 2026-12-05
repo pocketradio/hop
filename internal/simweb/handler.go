@@ -59,8 +59,20 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			_, _ = fmt.Fprintf(w, `<a href="/p/%d">next-%d</a>`, next, link)
 		}
 	}
+	if s.cfg.UniqueContent > 0 {
+		content := fmt.Sprintf("port-%d-host-%03d-page-%03d ", s.cfg.Port, host, page)
+		padding := s.cfg.UniqueContent / len(content)
+		if padding > 0 {
+			_, _ = fmt.Fprint(w, strings.Repeat(content, padding))
+		}
+	}
 	if host+1 < s.cfg.HostCount && page+1 < s.cfg.PagesPerHost {
 		_, _ = fmt.Fprintf(w, `<a href="http://h%03d.%s:%d/p/%d">next-host</a>`, host+1, s.cfg.Domain, s.cfg.Port, page+1)
+	}
+	if s.cfg.CompleteHostLinks && host == 0 && page == 0 {
+		for nextHost := 1; nextHost < s.cfg.HostCount; nextHost++ {
+			_, _ = fmt.Fprintf(w, `<a href="http://h%03d.%s:%d/p/0">host-root</a>`, nextHost, s.cfg.Domain, s.cfg.Port)
+		}
 	}
 	if s.cfg.TrapEvery > 0 && page%s.cfg.TrapEvery == 0 {
 		_, _ = fmt.Fprintf(w, `<a href="/private/%d?facet=%d">trap</a>`, page, page)

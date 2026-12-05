@@ -43,7 +43,6 @@ spec:
             - -nats-url=$(HOP_NATS_URL)
             - -workers=$(HOP_WORKERS)
             - -worker-id=$(WORKER_ID)
-            - -seed=$(HOP_SEED_URL)
             - -allow-private-ips=false
             - -metrics-addr=:9090
             - -stay-alive=true

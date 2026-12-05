@@ -36,6 +36,7 @@ func main() {
 	var (
 		dsn                = flag.String("postgres-dsn", os.Getenv("HOP_POSTGRES_DSN"), "PostgreSQL connection string")
 		redisAddr          = flag.String("redis-addr", "localhost:6379", "Redis address")
+		redisPrefix        = flag.String("redis-prefix", "hop", "Redis key namespace")
 		rawDir             = flag.String("raw-dir", "data/raw", "directory for raw pages")
 		concurrency        = flag.Int("concurrency", 8, "maximum concurrent fetches")
 		maxPages           = flag.Int("max-pages", 100, "maximum pages to crawl")
@@ -58,14 +59,15 @@ func main() {
 		metricsAddr        = flag.String("metrics-addr", "127.0.0.1:9090", "localhost address for metrics and pprof; empty disables")
 		recrawlAfter       = flag.Duration("recrawl-after", 0, "schedule pages older than this duration for recrawling")
 		stayAlive          = flag.Bool("stay-alive", false, "keep the worker process alive after the crawl is drained")
+		drainWait          = flag.Duration("drain-wait", 2*time.Second, "grace period for late distributed admissions after local idle")
 	)
 	flag.Var(&seedURLs, "seed", "seed URL; repeat for multiple seeds")
 	flag.Parse()
 
 	crawlID := fmt.Sprintf("%d", time.Now().UnixNano())
 	logger := slog.New(slog.NewTextHandler(os.Stdout, nil)).With("crawl_id", crawlID, "worker_id", *workerID, "shard_count", *shardCount)
-	if *dsn == "" || len(seedURLs) == 0 {
-		logger.Error("postgres-dsn and at least one seed are required")
+	if *dsn == "" || (len(seedURLs) == 0 && !*stayAlive) {
+		logger.Error("postgres-dsn and at least one seed are required unless stay-alive is enabled")
 		os.Exit(2)
 	}
 	if *concurrency < 1 || *parserConcurrency < 1 || *fetchQueueCapacity < 1 || *maxPages < 1 || *maxDepth < 0 || *maxBody < 1 || *maxRetries < 0 || *retryBackoff < 0 {
@@ -74,6 +76,7 @@ func main() {
 	}
 	workerList := splitWorkers(*workers)
 	routing := cluster.NewRouting(*workerID, *shardCount, workerList)
+	logger.Info("worker routing", "owned_shards", routing.OwnedShards())
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -94,7 +97,7 @@ func main() {
 		os.Exit(1)
 	}
 	frontierStore := frontier.New(redisClient, db, frontier.Config{
-		Prefix:             "hop",
+		Prefix:             *redisPrefix,
 		QueueCapacity:      1000,
 		LeaseTTL:           30 * time.Second,
 		MaxURLLength:       2048,
@@ -104,6 +107,8 @@ func main() {
 		MaxRepeatedSegment: 2,
 		MaxPagesPerHost:    100000,
 		MaxPagesPerPattern: 10000,
+		Shard:              routing.Shard,
+		OwnedShards:        routing.OwnedShards(),
 	})
 	if *recrawlAfter > 0 {
 		scheduled, err := db.ScheduleStalePages(ctx, int64(recrawlAfter.Seconds()), *maxPages)
@@ -117,6 +122,16 @@ func main() {
 			os.Exit(1)
 		}
 		logger.Info("recrawls scheduled", "scheduled", scheduled, "requeued", requeued)
+	}
+	if len(seedURLs) == 0 {
+		rebuilt, err := frontierStore.Rebuild(ctx, *maxPages)
+		if err != nil {
+			logger.Error("rebuild queued frontier", "error", err)
+			os.Exit(1)
+		}
+		if rebuilt > 0 {
+			logger.Info("rebuilt queued frontier", "urls", rebuilt)
+		}
 	}
 	var natsConn *nats.Conn
 	var publisher *admission.JetStream
@@ -133,7 +148,7 @@ func main() {
 			logger.Error("create nats admission stream", "error", err)
 			os.Exit(1)
 		}
-		fetchPipeline, err = pipeline.NewJetStream(natsConn, "HOP_FETCH_PARSE", "hop.fetch.results")
+		fetchPipeline, err = pipeline.NewJetStream(natsConn, "HOP_FETCH_PARSE_"+*workerID, "hop.fetch.results."+*workerID)
 		if err != nil {
 			logger.Error("create fetch parse stream", "error", err)
 			os.Exit(1)
@@ -176,11 +191,13 @@ func main() {
 		RetryBackoff:       *retryBackoff,
 		AllowPrivateIPs:    *allowPrivateIPs,
 		Metrics:            observability,
+		WaitForWork:        *drainWait,
+		KeepAlive:          *stayAlive,
 	}, db, raw, logger)
 
 	var stats crawler.Stats
 	if fetchPipeline != nil {
-		stats, err = c.RunWithPipeline(ctx, frontierStore, router, fetchPipeline, "parser-"+*workerID, seedURLs)
+		stats, err = c.RunWithPipeline(ctx, frontierStore, router, fetchPipeline, "parser", seedURLs)
 	} else {
 		stats, err = c.RunWithAdmission(ctx, frontierStore, router, seedURLs)
 	}

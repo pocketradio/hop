@@ -14,6 +14,8 @@ type Config struct {
 	RedirectEvery   int
 	DisallowPrivate bool
 	TrapEvery       int
+	UniqueContent   int
+	CompleteHostLinks bool
 	Domain          string
 	Port            int
 }
