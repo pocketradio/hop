@@ -66,6 +66,8 @@ func (s *memoryURLStore) TakePendingURLs(_ context.Context, _ string, _ int) ([]
 	return nil, nil
 }
 
+func (s *memoryURLStore) Outstanding(_ context.Context) (int64, int64, error) { return 0, 0, nil }
+
 func TestPatternSignature(t *testing.T) {
 	u, _ := url.Parse("https://example.com/cal/2026?month=12&page=3")
 	if got, want := patternSignature(u), "/cal/#?month=#&page=#"; got != want {

@@ -56,4 +56,5 @@ type URLStore interface {
 	SavePendingURL(context.Context, URLRecord) error
 	QueuedURLs(context.Context, int) ([]URLRecord, error)
 	TakePendingURLs(context.Context, string, int) ([]URLRecord, error)
+	Outstanding(context.Context) (queued, leased int64, err error)
 }
