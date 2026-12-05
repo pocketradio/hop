@@ -7,6 +7,14 @@ import (
 	"github.com/abhi/hop/internal/pipeline"
 )
 
+func TestDeliveryKeyUsesLogicalURLAcrossLeaseRedelivery(t *testing.T) {
+	first := deliveryKey("https://example.com/a", "lease-1")
+	second := deliveryKey("https://example.com/a", "lease-2")
+	if first != second {
+		t.Fatalf("redelivery keys differ: %q != %q", first, second)
+	}
+}
+
 func TestParseMessagePreservesFetchFailureCategory(t *testing.T) {
 	c := &Crawler{}
 	result, err := c.parseMessage(pipeline.FetchResult{
