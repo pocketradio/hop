@@ -87,6 +87,12 @@ func (c *Crawler) RunWithAdmission(ctx context.Context, f *frontier.Frontier, ad
 				return stats, err
 			}
 			stats.Retries += done.retries
+			if done.page.DuplicateOf != "" {
+				stats.Duplicates++
+			}
+			if done.page.NearDuplicateOf != "" {
+				stats.NearDuplicates++
+			}
 			if done.err != nil {
 				stats.Failed++
 				if errors.Is(done.err, errRobotsBlocked) {

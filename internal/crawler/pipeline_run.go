@@ -200,6 +200,12 @@ func (c *Crawler) finishPipelineResult(ctx context.Context, f *frontier.Frontier
 		return err
 	}
 	stats.Retries += done.retries
+	if done.page.DuplicateOf != "" {
+		stats.Duplicates++
+	}
+	if done.page.NearDuplicateOf != "" {
+		stats.NearDuplicates++
+	}
 	if done.err != nil {
 		stats.Failed++
 		if errors.Is(done.err, errRobotsBlocked) {
