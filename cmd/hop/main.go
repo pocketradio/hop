@@ -52,6 +52,7 @@ func main() {
 		shardCount         = flag.Int("shard-count", 32, "number of logical host shards")
 		parserConcurrency  = flag.Int("parser-concurrency", 2, "maximum concurrent parser workers")
 		fetchQueueCapacity = flag.Int("fetch-queue-capacity", 16, "maximum fetch results waiting for parsing")
+		recrawlAfter       = flag.Duration("recrawl-after", 0, "schedule pages older than this duration for recrawling")
 	)
 	flag.Var(&seedURLs, "seed", "seed URL; repeat for multiple seeds")
 	flag.Parse()
@@ -97,6 +98,19 @@ func main() {
 		MaxPagesPerHost:    100000,
 		MaxPagesPerPattern: 10000,
 	})
+	if *recrawlAfter > 0 {
+		scheduled, err := db.ScheduleStalePages(ctx, int64(recrawlAfter.Seconds()), *maxPages)
+		if err != nil {
+			logger.Error("schedule recrawls", "error", err)
+			os.Exit(1)
+		}
+		requeued, err := frontierStore.RequeueDueRecrawls(ctx, *maxPages)
+		if err != nil {
+			logger.Error("requeue recrawls", "error", err)
+			os.Exit(1)
+		}
+		logger.Info("recrawls scheduled", "scheduled", scheduled, "requeued", requeued)
+	}
 	var natsConn *nats.Conn
 	var publisher *admission.JetStream
 	var fetchPipeline *pipeline.JetStream
@@ -161,7 +175,7 @@ func main() {
 		logger.Error("crawl failed", "error", err)
 		os.Exit(1)
 	}
-	logger.Info("crawl complete", "fetched", stats.Fetched, "failed", stats.Failed, "discovered", stats.Discovered)
+	logger.Info("crawl complete", "fetched", stats.Fetched, "failed", stats.Failed, "discovered", stats.Discovered, "duplicates", stats.Duplicates, "near_duplicates", stats.NearDuplicates)
 }
 
 func defaultWorkerID() string {
