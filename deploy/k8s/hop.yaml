@@ -1,0 +1,110 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: hop-metrics
+  namespace: hop
+spec:
+  selector:
+    app: hop
+  ports:
+    - name: metrics
+      port: 9090
+      targetPort: 9090
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: hop-worker
+  namespace: hop
+spec:
+  serviceName: hop-worker
+  replicas: 2
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels:
+      app: hop
+  template:
+    metadata:
+      labels:
+        app: hop
+    spec:
+      terminationGracePeriodSeconds: 30
+      initContainers:
+        - name: wait-for-dependencies
+          image: busybox:1.36
+          command: ["sh", "-c", "until nc -z postgres 5432 && nc -z redis 6379 && nc -z nats 4222; do sleep 2; done"]
+      containers:
+        - name: hop
+          image: hop:dev
+          imagePullPolicy: IfNotPresent
+          args:
+            - -postgres-dsn=$(HOP_POSTGRES_DSN)
+            - -redis-addr=$(HOP_REDIS_ADDR)
+            - -nats-url=$(HOP_NATS_URL)
+            - -workers=$(HOP_WORKERS)
+            - -worker-id=$(WORKER_ID)
+            - -seed=$(HOP_SEED_URL)
+            - -allow-private-ips=false
+            - -metrics-addr=:9090
+            - -stay-alive=true
+          env:
+            - name: HOP_POSTGRES_DSN
+              valueFrom:
+                secretKeyRef: {name: hop-secrets, key: HOP_POSTGRES_DSN}
+            - name: HOP_REDIS_ADDR
+              valueFrom:
+                configMapKeyRef: {name: hop-config, key: HOP_REDIS_ADDR}
+            - name: HOP_NATS_URL
+              valueFrom:
+                configMapKeyRef: {name: hop-config, key: HOP_NATS_URL}
+            - name: HOP_WORKERS
+              valueFrom:
+                configMapKeyRef: {name: hop-config, key: HOP_WORKERS}
+            - name: HOP_SEED_URL
+              valueFrom:
+                configMapKeyRef: {name: hop-config, key: HOP_SEED_URL}
+            - name: WORKER_ID
+              valueFrom:
+                fieldRef: {fieldPath: metadata.name}
+          ports:
+            - name: metrics
+              containerPort: 9090
+          lifecycle:
+            preStop:
+              exec:
+                command: ["/bin/sh", "-c", "sleep 5"]
+          startupProbe:
+            httpGet: {path: /healthz, port: metrics}
+            failureThreshold: 30
+            periodSeconds: 2
+          readinessProbe:
+            httpGet: {path: /readyz, port: metrics}
+            periodSeconds: 5
+          livenessProbe:
+            httpGet: {path: /healthz, port: metrics}
+            periodSeconds: 10
+          resources:
+            requests: {cpu: 100m, memory: 128Mi}
+            limits: {cpu: "1", memory: 512Mi}
+          volumeMounts:
+            - name: raw
+              mountPath: /app/data/raw
+  volumeClaimTemplates:
+    - metadata:
+        name: raw
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests:
+            storage: 1Gi
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: hop-worker
+  namespace: hop
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: hop
