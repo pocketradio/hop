@@ -11,6 +11,7 @@ import (
 )
 
 type FetchResult struct {
+	RunID      string     `json:"run_id"`
 	URL        string     `json:"url"`
 	Host       string     `json:"host"`
 	Depth      int        `json:"depth"`
@@ -27,14 +28,23 @@ type JetStream struct {
 	js      nats.JetStreamContext
 	stream  string
 	subject string
+	runID   string
 }
 
-func NewJetStream(nc *nats.Conn, stream, subject string) (*JetStream, error) {
+func NewJetStream(nc *nats.Conn, stream, subject string, runIDs ...string) (*JetStream, error) {
 	if stream == "" {
 		stream = "HOP_FETCH_PARSE"
 	}
 	if subject == "" {
 		subject = "hop.fetch.results"
+	}
+	runID := ""
+	if len(runIDs) > 0 {
+		runID = runIDs[0]
+	}
+	if runID != "" {
+		stream = "HOP_RUN_" + runID + "_" + stream
+		subject = "hop.run." + runID + "." + subject
 	}
 	js, err := nc.JetStream()
 	if err != nil {
@@ -43,10 +53,13 @@ func NewJetStream(nc *nats.Conn, stream, subject string) (*JetStream, error) {
 	if _, err := js.AddStream(&nats.StreamConfig{Name: stream, Subjects: []string{subject}, Storage: nats.FileStorage}); err != nil && err != nats.ErrStreamNameAlreadyInUse {
 		return nil, fmt.Errorf("create fetch stream: %w", err)
 	}
-	return &JetStream{js: js, stream: stream, subject: subject}, nil
+	return &JetStream{js: js, stream: stream, subject: subject, runID: runID}, nil
 }
 
 func (j *JetStream) Publish(_ context.Context, result FetchResult) error {
+	if result.RunID == "" {
+		result.RunID = j.runID
+	}
 	body, err := json.Marshal(result)
 	if err != nil {
 		return err
@@ -72,6 +85,9 @@ func (j *JetStream) Consume(ctx context.Context, durable string, workers int, ha
 			for message := range deliveries {
 				var result FetchResult
 				if err := json.Unmarshal(message.Data, &result); err != nil {
+					continue
+				}
+				if j.runID != "" && result.RunID != j.runID {
 					continue
 				}
 				if err := handler(ctx, result); err != nil {
