@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/abhi/hop/internal/dedupe"
 	"github.com/abhi/hop/internal/store"
 )
 
@@ -35,13 +36,15 @@ type Config struct {
 }
 
 type Stats struct {
-	Fetched       int
-	Failed        int
-	Discovered    int
-	RobotsBlocked int
-	SSRFBlocked   int
-	DNSFailures   int
-	Retries       int
+	Fetched        int
+	Failed         int
+	Discovered     int
+	RobotsBlocked  int
+	SSRFBlocked    int
+	DNSFailures    int
+	Retries        int
+	Duplicates     int
+	NearDuplicates int
 }
 
 type item struct {
@@ -70,6 +73,7 @@ type Crawler struct {
 	client     *http.Client
 	robots     *robotsChecker
 	validators store.ValidatorStore
+	content    store.ContentStore
 }
 
 func New(cfg Config, pages store.PageStore, raw *store.FileStore, logger *slog.Logger) *Crawler {
@@ -97,6 +101,9 @@ func New(cfg Config, pages store.PageStore, raw *store.FileStore, logger *slog.L
 	c := &Crawler{cfg: cfg, pages: pages, raw: raw, log: logger, client: client}
 	if validators, ok := pages.(store.ValidatorStore); ok {
 		c.validators = validators
+	}
+	if content, ok := pages.(store.ContentStore); ok {
+		c.content = content
 	}
 	c.robots = newRobotsChecker(robotsClient, cfg.UserAgent, cfg.RobotsTTL)
 	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
@@ -272,6 +279,21 @@ func (c *Crawler) fetchPage(ctx context.Context, job item, host string) result {
 	}
 	hash := sha256.Sum256(body)
 	page.BodyHash = hex.EncodeToString(hash[:])
+	page.SimHash = dedupe.Encode(dedupe.SimHash(body))
+	if c.content != nil {
+		page.DuplicateOf, err = c.content.FindExactDuplicate(ctx, page.URL, page.BodyHash)
+		if err != nil {
+			page.Err = err.Error()
+			return result{item: job, page: page, err: err, when: when, host: host, delay: maxDuration(c.cfg.MinDelay, retryDelay), retries: retries}
+		}
+		if page.DuplicateOf == "" {
+			page.NearDuplicateOf, err = c.content.FindNearDuplicate(ctx, page.URL, page.SimHash, 3)
+			if err != nil {
+				page.Err = err.Error()
+				return result{item: job, page: page, err: err, when: when, host: host, delay: maxDuration(c.cfg.MinDelay, retryDelay), retries: retries}
+			}
+		}
+	}
 	if c.raw != nil {
 		page.RawPath, err = c.raw.Save(ctx, job.url.String(), when, body)
 		if err != nil {
@@ -286,7 +308,7 @@ func (c *Crawler) fetchPage(ctx context.Context, job item, host string) result {
 }
 
 func (c *Crawler) parseFetched(done result) result {
-	if done.err != nil || len(done.body) == 0 || !isHTML(done.page.ContentType) || done.page.Status == http.StatusNotModified {
+	if done.err != nil || done.page.DuplicateOf != "" || done.page.NearDuplicateOf != "" || len(done.body) == 0 || !isHTML(done.page.ContentType) || done.page.Status == http.StatusNotModified {
 		return done
 	}
 	doc, err := Parse(done.body, done.item.url)
