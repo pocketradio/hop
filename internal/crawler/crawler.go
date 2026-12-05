@@ -35,6 +35,8 @@ type Config struct {
 	RetryBackoff       time.Duration
 	AllowPrivateIPs    bool
 	Metrics            *metrics.Metrics
+	WaitForWork        time.Duration
+	KeepAlive          bool
 }
 
 type Stats struct {

@@ -51,6 +51,7 @@ type URLRecord struct {
 
 type URLStore interface {
 	RecordURL(context.Context, URLRecord) (bool, error)
+	URLStatus(context.Context, string) (string, error)
 	MarkURL(context.Context, string, string) error
 	SavePendingURL(context.Context, URLRecord) error
 	QueuedURLs(context.Context, int) ([]URLRecord, error)

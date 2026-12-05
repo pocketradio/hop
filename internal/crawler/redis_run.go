@@ -72,7 +72,32 @@ func (c *Crawler) RunWithAdmission(ctx context.Context, f *frontier.Frontier, ad
 				return stats, err
 			}
 			if !hasWork {
-				break
+				// Redis is rebuildable; reconcile durable queued URLs before
+				// treating an empty local frontier as crawl completion.
+				rebuilt, err := f.Rebuild(ctx, c.cfg.MaxPages)
+				if err != nil {
+					return stats, err
+				}
+				if rebuilt > 0 {
+					continue
+				}
+				if c.cfg.WaitForWork <= 0 {
+					break
+				}
+				if err := wait(ctx, c.cfg.WaitForWork); err != nil {
+					return stats, err
+				}
+				// A local frontier can be empty while another worker is still
+				// publishing links. Re-check after the drain grace period before
+				// ending a finite crawl.
+				hasWork, err = f.HasWork(ctx)
+				if err != nil {
+					return stats, err
+				}
+				if !hasWork && !c.cfg.KeepAlive {
+					break
+				}
+				continue
 			}
 			time.Sleep(25 * time.Millisecond)
 			continue
@@ -87,7 +112,7 @@ func (c *Crawler) RunWithAdmission(ctx context.Context, f *frontier.Frontier, ad
 			if err := c.pages.SavePage(ctx, done.page); err != nil {
 				return stats, err
 			}
-			if err := f.Ack(ctx, frontier.Job{URL: done.page.URL, Host: done.host, Item: fmt.Sprintf("%d|%s", done.item.depth, done.page.URL)}, done.err == nil, done.delay); err != nil {
+			if err := f.Ack(ctx, frontier.Job{URL: done.page.URL, Host: done.host, Item: done.item.leaseID}, done.err == nil, done.delay); err != nil {
 				return stats, err
 			}
 			c.recordOutcome(done)

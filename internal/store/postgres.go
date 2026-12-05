@@ -55,6 +55,13 @@ ALTER TABLE pages ADD COLUMN IF NOT EXISTS sim_hash TEXT NOT NULL DEFAULT '';
 ALTER TABLE pages ADD COLUMN IF NOT EXISTS duplicate_of TEXT NOT NULL DEFAULT '';
 ALTER TABLE pages ADD COLUMN IF NOT EXISTS near_duplicate_of TEXT NOT NULL DEFAULT '';
 
+DELETE FROM pages older
+USING pages newer
+WHERE older.url = newer.url
+  AND (older.fetched_at, older.id) < (newer.fetched_at, newer.id);
+
+CREATE UNIQUE INDEX IF NOT EXISTS pages_url_unique ON pages (url);
+
 CREATE TABLE IF NOT EXISTS discovered_urls (
     url TEXT PRIMARY KEY,
     host TEXT NOT NULL,
@@ -93,6 +100,18 @@ ON CONFLICT (url) DO NOTHING;`
 	}
 	count, err := result.RowsAffected()
 	return count == 1, err
+}
+
+func (p *Postgres) URLStatus(ctx context.Context, rawURL string) (string, error) {
+	var status string
+	err := p.db.QueryRowContext(ctx, `SELECT status FROM discovered_urls WHERE url = $1`, rawURL).Scan(&status)
+	if err == sql.ErrNoRows {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("read URL status: %w", err)
+	}
+	return status, nil
 }
 
 func (p *Postgres) MarkURL(ctx context.Context, rawURL, status string) error {
@@ -261,7 +280,22 @@ func (p *Postgres) TakeDueRecrawls(ctx context.Context, limit int) ([]URLRecord,
 func (p *Postgres) SavePage(ctx context.Context, page Page) error {
 	const query = `
 	INSERT INTO pages (url, fetched_at, status, content_type, etag, last_modified, body_hash, sim_hash, duplicate_of, near_duplicate_of, raw_path, title, text_length, link_count, error)
-	VALUES ($1, to_timestamp($2), $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15);`
+	VALUES ($1, to_timestamp($2), $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+	ON CONFLICT (url) DO UPDATE SET
+	  fetched_at = EXCLUDED.fetched_at,
+	  status = EXCLUDED.status,
+	  content_type = EXCLUDED.content_type,
+	  etag = EXCLUDED.etag,
+	  last_modified = EXCLUDED.last_modified,
+	  body_hash = EXCLUDED.body_hash,
+	  sim_hash = EXCLUDED.sim_hash,
+	  duplicate_of = EXCLUDED.duplicate_of,
+	  near_duplicate_of = EXCLUDED.near_duplicate_of,
+	  raw_path = EXCLUDED.raw_path,
+	  title = EXCLUDED.title,
+	  text_length = EXCLUDED.text_length,
+	  link_count = EXCLUDED.link_count,
+	  error = EXCLUDED.error;`
 	if _, err := p.db.ExecContext(ctx, query, page.URL, page.FetchedAt, page.Status, page.ContentType, page.ETag, page.LastModified, page.BodyHash, page.SimHash, page.DuplicateOf, page.NearDuplicateOf, page.RawPath, page.Title, page.TextLength, page.LinkCount, page.Err); err != nil {
 		return fmt.Errorf("save page: %w", err)
 	}

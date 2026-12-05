@@ -14,6 +14,7 @@ type FetchResult struct {
 	URL        string     `json:"url"`
 	Host       string     `json:"host"`
 	Depth      int        `json:"depth"`
+	LeaseID    string     `json:"lease_id"`
 	Page       store.Page `json:"page"`
 	Body       []byte     `json:"body,omitempty"`
 	DelayNanos int64      `json:"delay_nanos"`

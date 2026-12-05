@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -93,6 +94,14 @@ func (t *safeTransport) lookup(ctx context.Context, host string) ([]net.IP, erro
 	if ip := net.ParseIP(host); ip != nil {
 		return []net.IP{ip}, nil
 	}
+	if ips := hostsFileIPs(host); len(ips) > 0 {
+		return ips, nil
+	}
+	if gateway := os.Getenv("HOP_HOST_GATEWAY"); gateway != "" && strings.HasSuffix(host, ".127.0.0.1.nip.io") {
+		if ip := net.ParseIP(gateway); ip != nil {
+			return []net.IP{ip}, nil
+		}
+	}
 	now := time.Now()
 	t.cache.mu.Lock()
 	entry, ok := t.cache.entries[host]
@@ -115,6 +124,29 @@ func (t *safeTransport) lookup(ctx context.Context, host string) ([]net.IP, erro
 	t.cache.entries[host] = entry
 	t.cache.mu.Unlock()
 	return ips, err
+}
+
+func hostsFileIPs(host string) []net.IP {
+	body, err := os.ReadFile("/etc/hosts")
+	if err != nil {
+		return nil
+	}
+	var ips []net.IP
+	for _, line := range strings.Split(string(body), "\n") {
+		fields := strings.Fields(strings.SplitN(line, "#", 2)[0])
+		if len(fields) < 2 {
+			continue
+		}
+		for _, name := range fields[1:] {
+			if name == host {
+				if ip := net.ParseIP(fields[0]); ip != nil {
+					ips = append(ips, ip)
+				}
+				break
+			}
+		}
+	}
+	return ips
 }
 
 func blockedIP(ip net.IP) bool {

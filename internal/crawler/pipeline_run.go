@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"sync"
 	"time"
 
 	"github.com/abhi/hop/internal/frontier"
@@ -61,10 +62,19 @@ func (c *Crawler) RunWithPipeline(ctx context.Context, f *frontier.Frontier, adm
 	defer cancel()
 	parsed := make(chan pipelineResult, parserConcurrency)
 	consumerErr := make(chan error, 1)
+	completed := sync.Map{}
 	go func() {
 		err := stream.Consume(runCtx, durable, parserConcurrency, func(ctx context.Context, message pipeline.FetchResult) error {
+			key := message.LeaseID
+			if key == "" {
+				key = message.URL
+			}
+			if _, loaded := completed.LoadOrStore(key, struct{}{}); loaded {
+				return nil
+			}
 			parsedResult, err := c.parseMessage(message)
 			if err != nil {
+				completed.Delete(key)
 				return err
 			}
 			completion := make(chan error, 1)
@@ -75,8 +85,12 @@ func (c *Crawler) RunWithPipeline(ctx context.Context, f *frontier.Frontier, adm
 			}
 			select {
 			case err := <-completion:
+				if err != nil {
+					completed.Delete(key)
+				}
 				return err
 			case <-ctx.Done():
+				completed.Delete(key)
 				return ctx.Err()
 			}
 		})
@@ -122,7 +136,32 @@ func (c *Crawler) RunWithPipeline(ctx context.Context, f *frontier.Frontier, adm
 				return stats, err
 			}
 			if !hasWork {
-				break
+				// Redis is rebuildable; reconcile durable queued URLs before
+				// treating an empty local frontier as crawl completion.
+				rebuilt, err := f.Rebuild(ctx, c.cfg.MaxPages)
+				if err != nil {
+					return stats, err
+				}
+				if rebuilt > 0 {
+					continue
+				}
+				if c.cfg.WaitForWork <= 0 {
+					break
+				}
+				if err := wait(runCtx, c.cfg.WaitForWork); err != nil {
+					return stats, err
+				}
+				// A local frontier can be empty while another worker is still
+				// publishing links. Re-check after the drain grace period before
+				// ending a finite crawl.
+				hasWork, err = f.HasWork(ctx)
+				if err != nil {
+					return stats, err
+				}
+				if !hasWork && !c.cfg.KeepAlive {
+					break
+				}
+				continue
 			}
 			time.Sleep(25 * time.Millisecond)
 			continue
@@ -164,7 +203,7 @@ func (c *Crawler) RunWithPipeline(ctx context.Context, f *frontier.Frontier, adm
 
 func (c *Crawler) fetchMessage(done result) pipeline.FetchResult {
 	message := pipeline.FetchResult{
-		URL: done.page.URL, Host: done.host, Depth: done.item.depth,
+		URL: done.page.URL, Host: done.host, Depth: done.item.depth, LeaseID: done.item.leaseID,
 		Page: done.page, Body: done.body, DelayNanos: done.delay.Nanoseconds(), Retries: done.retries,
 	}
 	if done.err != nil {
@@ -186,7 +225,7 @@ func (c *Crawler) parseMessage(message pipeline.FetchResult) (result, error) {
 	if err != nil {
 		return result{}, err
 	}
-	done := result{item: item{url: u, depth: message.Depth}, page: message.Page, body: message.Body, host: message.Host, delay: time.Duration(message.DelayNanos), retries: message.Retries}
+	done := result{item: item{url: u, depth: message.Depth, leaseID: message.LeaseID}, page: message.Page, body: message.Body, host: message.Host, delay: time.Duration(message.DelayNanos), retries: message.Retries}
 	if message.Error != "" {
 		done.err = errors.New(message.Error)
 		switch message.ErrorKind {
@@ -206,7 +245,7 @@ func (c *Crawler) finishPipelineResult(ctx context.Context, f *frontier.Frontier
 	if err := c.pages.SavePage(ctx, done.page); err != nil {
 		return err
 	}
-	if err := f.Ack(ctx, frontier.Job{URL: done.page.URL, Host: done.host, Item: fmt.Sprintf("%d|%s", done.item.depth, done.page.URL)}, done.err == nil, done.delay); err != nil {
+	if err := f.Ack(ctx, frontier.Job{URL: done.page.URL, Host: done.host, Item: done.item.leaseID}, done.err == nil, done.delay); err != nil {
 		return err
 	}
 	c.recordOutcome(done)
