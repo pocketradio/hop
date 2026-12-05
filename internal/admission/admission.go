@@ -12,6 +12,7 @@ import (
 )
 
 type Message struct {
+	RunID string `json:"run_id"`
 	URL   string `json:"url"`
 	Depth int    `json:"depth"`
 }
@@ -58,14 +59,23 @@ type JetStream struct {
 	js     nats.JetStreamContext
 	stream string
 	prefix string
+	runID  string
 }
 
-func NewJetStream(nc *nats.Conn, stream, prefix string) (*JetStream, error) {
+func NewJetStream(nc *nats.Conn, stream, prefix string, runIDs ...string) (*JetStream, error) {
 	if stream == "" {
 		stream = "HOP_ADMISSION"
 	}
 	if prefix == "" {
 		prefix = "hop.admission"
+	}
+	runID := ""
+	if len(runIDs) > 0 {
+		runID = runIDs[0]
+	}
+	if runID != "" {
+		stream = "HOP_RUN_" + runID + "_ADMISSION"
+		prefix = "hop.run." + runID + ".admission"
 	}
 	js, err := nc.JetStream()
 	if err != nil {
@@ -74,10 +84,13 @@ func NewJetStream(nc *nats.Conn, stream, prefix string) (*JetStream, error) {
 	if _, err := js.AddStream(&nats.StreamConfig{Name: stream, Subjects: []string{prefix + ".>"}, Storage: nats.FileStorage}); err != nil && err != nats.ErrStreamNameAlreadyInUse {
 		return nil, fmt.Errorf("create admission stream: %w", err)
 	}
-	return &JetStream{js: js, stream: stream, prefix: prefix}, nil
+	return &JetStream{js: js, stream: stream, prefix: prefix, runID: runID}, nil
 }
 
 func (j *JetStream) Publish(_ context.Context, shard int, message Message) error {
+	if message.RunID == "" {
+		message.RunID = j.runID
+	}
 	body, err := json.Marshal(message)
 	if err != nil {
 		return err
@@ -107,6 +120,9 @@ func (j *JetStream) Consume(ctx context.Context, shard int, durable string, hand
 			var admission Message
 			if err := json.Unmarshal(message.Data, &admission); err != nil {
 				return fmt.Errorf("decode admission message: %w", err)
+			}
+			if j.runID != "" && admission.RunID != j.runID {
+				return fmt.Errorf("admission message run ID %q does not match %q", admission.RunID, j.runID)
 			}
 			if err := handler(ctx, admission); err != nil {
 				continue
