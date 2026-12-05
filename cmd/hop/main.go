@@ -13,6 +13,7 @@ import (
 	"github.com/abhi/hop/internal/cluster"
 	"github.com/abhi/hop/internal/crawler"
 	"github.com/abhi/hop/internal/frontier"
+	"github.com/abhi/hop/internal/pipeline"
 	"github.com/abhi/hop/internal/store"
 	"github.com/nats-io/nats.go"
 	"github.com/redis/go-redis/v9"
@@ -30,25 +31,27 @@ func (s *seeds) Set(value string) error {
 func main() {
 	var seedURLs seeds
 	var (
-		dsn             = flag.String("postgres-dsn", os.Getenv("HOP_POSTGRES_DSN"), "PostgreSQL connection string")
-		redisAddr       = flag.String("redis-addr", "localhost:6379", "Redis address")
-		rawDir          = flag.String("raw-dir", "data/raw", "directory for raw pages")
-		concurrency     = flag.Int("concurrency", 8, "maximum concurrent fetches")
-		maxPages        = flag.Int("max-pages", 100, "maximum pages to crawl")
-		maxDepth        = flag.Int("max-depth", 10, "maximum link depth")
-		minDelay        = flag.Duration("min-delay", time.Second, "minimum delay between requests to one host")
-		timeout         = flag.Duration("timeout", 15*time.Second, "request timeout")
-		maxBody         = flag.Int64("max-body", 10<<20, "maximum response body size")
-		userAgent       = flag.String("user-agent", "Hop/0.1 (+https://github.com/abhi/hop)", "crawler user agent")
-		robotsTTL       = flag.Duration("robots-ttl", 10*time.Minute, "robots.txt cache duration")
-		dnsCacheTTL     = flag.Duration("dns-cache-ttl", time.Minute, "DNS cache duration")
-		maxRetries      = flag.Int("max-retries", 2, "maximum transient fetch retries")
-		retryBackoff    = flag.Duration("retry-backoff", time.Second, "base transient retry delay")
-		allowPrivateIPs = flag.Bool("allow-private-ips", false, "allow private and loopback addresses for local testing")
-		natsURL         = flag.String("nats-url", "", "NATS server URL; empty disables remote admission")
-		workerID        = flag.String("worker-id", defaultWorkerID(), "worker identity")
-		workers         = flag.String("workers", "", "comma-separated worker identities")
-		shardCount      = flag.Int("shard-count", 32, "number of logical host shards")
+		dsn                = flag.String("postgres-dsn", os.Getenv("HOP_POSTGRES_DSN"), "PostgreSQL connection string")
+		redisAddr          = flag.String("redis-addr", "localhost:6379", "Redis address")
+		rawDir             = flag.String("raw-dir", "data/raw", "directory for raw pages")
+		concurrency        = flag.Int("concurrency", 8, "maximum concurrent fetches")
+		maxPages           = flag.Int("max-pages", 100, "maximum pages to crawl")
+		maxDepth           = flag.Int("max-depth", 10, "maximum link depth")
+		minDelay           = flag.Duration("min-delay", time.Second, "minimum delay between requests to one host")
+		timeout            = flag.Duration("timeout", 15*time.Second, "request timeout")
+		maxBody            = flag.Int64("max-body", 10<<20, "maximum response body size")
+		userAgent          = flag.String("user-agent", "Hop/0.1 (+https://github.com/abhi/hop)", "crawler user agent")
+		robotsTTL          = flag.Duration("robots-ttl", 10*time.Minute, "robots.txt cache duration")
+		dnsCacheTTL        = flag.Duration("dns-cache-ttl", time.Minute, "DNS cache duration")
+		maxRetries         = flag.Int("max-retries", 2, "maximum transient fetch retries")
+		retryBackoff       = flag.Duration("retry-backoff", time.Second, "base transient retry delay")
+		allowPrivateIPs    = flag.Bool("allow-private-ips", false, "allow private and loopback addresses for local testing")
+		natsURL            = flag.String("nats-url", "", "NATS server URL; empty disables remote admission")
+		workerID           = flag.String("worker-id", defaultWorkerID(), "worker identity")
+		workers            = flag.String("workers", "", "comma-separated worker identities")
+		shardCount         = flag.Int("shard-count", 32, "number of logical host shards")
+		parserConcurrency  = flag.Int("parser-concurrency", 2, "maximum concurrent parser workers")
+		fetchQueueCapacity = flag.Int("fetch-queue-capacity", 16, "maximum fetch results waiting for parsing")
 	)
 	flag.Var(&seedURLs, "seed", "seed URL; repeat for multiple seeds")
 	flag.Parse()
@@ -58,7 +61,7 @@ func main() {
 		logger.Error("postgres-dsn and at least one seed are required")
 		os.Exit(2)
 	}
-	if *concurrency < 1 || *maxPages < 1 || *maxDepth < 0 || *maxBody < 1 || *maxRetries < 0 || *retryBackoff < 0 {
+	if *concurrency < 1 || *parserConcurrency < 1 || *fetchQueueCapacity < 1 || *maxPages < 1 || *maxDepth < 0 || *maxBody < 1 || *maxRetries < 0 || *retryBackoff < 0 {
 		logger.Error("concurrency, max-pages, and max-body must be positive; max-depth and max-retries cannot be negative")
 		os.Exit(2)
 	}
@@ -96,6 +99,7 @@ func main() {
 	})
 	var natsConn *nats.Conn
 	var publisher *admission.JetStream
+	var fetchPipeline *pipeline.JetStream
 	if *natsURL != "" {
 		natsConn, err = nats.Connect(*natsURL)
 		if err != nil {
@@ -106,6 +110,11 @@ func main() {
 		publisher, err = admission.NewJetStream(natsConn, "HOP_ADMISSION", "hop.admission")
 		if err != nil {
 			logger.Error("create nats admission stream", "error", err)
+			os.Exit(1)
+		}
+		fetchPipeline, err = pipeline.NewJetStream(natsConn, "HOP_FETCH_PARSE", "hop.fetch.results")
+		if err != nil {
+			logger.Error("create fetch parse stream", "error", err)
 			os.Exit(1)
 		}
 	}
@@ -126,21 +135,28 @@ func main() {
 
 	raw := store.NewFileStore(*rawDir)
 	c := crawler.New(crawler.Config{
-		Concurrency:     *concurrency,
-		MaxPages:        *maxPages,
-		MaxDepth:        *maxDepth,
-		MinDelay:        *minDelay,
-		Timeout:         *timeout,
-		MaxBody:         *maxBody,
-		UserAgent:       *userAgent,
-		RobotsTTL:       *robotsTTL,
-		DNSCacheTTL:     *dnsCacheTTL,
-		MaxRetries:      *maxRetries,
-		RetryBackoff:    *retryBackoff,
-		AllowPrivateIPs: *allowPrivateIPs,
+		Concurrency:        *concurrency,
+		ParserConcurrency:  *parserConcurrency,
+		FetchQueueCapacity: *fetchQueueCapacity,
+		MaxPages:           *maxPages,
+		MaxDepth:           *maxDepth,
+		MinDelay:           *minDelay,
+		Timeout:            *timeout,
+		MaxBody:            *maxBody,
+		UserAgent:          *userAgent,
+		RobotsTTL:          *robotsTTL,
+		DNSCacheTTL:        *dnsCacheTTL,
+		MaxRetries:         *maxRetries,
+		RetryBackoff:       *retryBackoff,
+		AllowPrivateIPs:    *allowPrivateIPs,
 	}, db, raw, logger)
 
-	stats, err := c.RunWithAdmission(ctx, frontierStore, router, seedURLs)
+	var stats crawler.Stats
+	if fetchPipeline != nil {
+		stats, err = c.RunWithPipeline(ctx, frontierStore, router, fetchPipeline, "parser-"+*workerID, seedURLs)
+	} else {
+		stats, err = c.RunWithAdmission(ctx, frontierStore, router, seedURLs)
+	}
 	if err != nil {
 		logger.Error("crawl failed", "error", err)
 		os.Exit(1)
