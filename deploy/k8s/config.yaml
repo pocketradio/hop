@@ -1,0 +1,10 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: hop-config
+  namespace: hop
+data:
+  HOP_REDIS_ADDR: redis:6379
+  HOP_NATS_URL: nats://nats:4222
+  HOP_SEED_URL: https://example.com
+  HOP_WORKERS: hop-worker-0,hop-worker-1
