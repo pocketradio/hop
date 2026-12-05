@@ -1,0 +1,231 @@
+package crawler
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/url"
+	"time"
+
+	"github.com/abhi/hop/internal/frontier"
+	"github.com/abhi/hop/internal/pipeline"
+)
+
+type pipelineResult struct {
+	result   result
+	complete chan error
+}
+
+type fetchEvent struct {
+	result    result
+	published bool
+	err       error
+}
+
+func (c *Crawler) RunWithPipeline(ctx context.Context, f *frontier.Frontier, admission URLAdmission, stream *pipeline.JetStream, durable string, rawSeeds []string) (Stats, error) {
+	stats := Stats{}
+	for _, raw := range rawSeeds {
+		u, err := Normalize(raw, nil)
+		if err != nil {
+			return stats, fmt.Errorf("normalize seed %q: %w", raw, err)
+		}
+		added, err := admission.Enqueue(ctx, u.String(), 0)
+		if err != nil {
+			return stats, err
+		}
+		if added {
+			stats.Discovered++
+		}
+	}
+	if _, err := f.RecoverExpired(ctx); err != nil {
+		return stats, err
+	}
+
+	fetchConcurrency := c.cfg.Concurrency
+	if fetchConcurrency < 1 {
+		fetchConcurrency = 1
+	}
+	parserConcurrency := c.cfg.ParserConcurrency
+	if parserConcurrency < 1 {
+		parserConcurrency = fetchConcurrency
+	}
+	queueCapacity := c.cfg.FetchQueueCapacity
+	if queueCapacity < fetchConcurrency+parserConcurrency {
+		queueCapacity = fetchConcurrency + parserConcurrency
+	}
+
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	parsed := make(chan pipelineResult, parserConcurrency)
+	consumerErr := make(chan error, 1)
+	go func() {
+		err := stream.Consume(runCtx, durable, parserConcurrency, func(ctx context.Context, message pipeline.FetchResult) error {
+			parsedResult, err := c.parseMessage(message)
+			if err != nil {
+				return err
+			}
+			completion := make(chan error, 1)
+			select {
+			case parsed <- pipelineResult{result: parsedResult, complete: completion}:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+			select {
+			case err := <-completion:
+				return err
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		})
+		if err != nil && !errors.Is(err, context.Canceled) {
+			consumerErr <- err
+		}
+	}()
+
+	fetches := make(chan fetchEvent, fetchConcurrency)
+	fetching := 0
+	inFlight := 0
+	processed := 0
+	for processed < c.cfg.MaxPages {
+		for fetching < fetchConcurrency && inFlight < queueCapacity && processed+inFlight < c.cfg.MaxPages {
+			job, ok, err := f.Lease(ctx)
+			if err != nil {
+				return stats, err
+			}
+			if !ok {
+				break
+			}
+			u, err := url.Parse(job.URL)
+			if err != nil {
+				return stats, err
+			}
+			fetching++
+			inFlight++
+			go func(job frontier.Job, target *url.URL) {
+				fetched := c.fetchPage(runCtx, item{url: target, depth: job.Depth}, job.Host)
+				event := fetchEvent{result: fetched, published: true}
+				message := c.fetchMessage(fetched)
+				if err := stream.Publish(runCtx, message); err != nil {
+					event.published = false
+					event.err = err
+				}
+				fetches <- event
+			}(job, u)
+		}
+
+		if fetching == 0 && inFlight == 0 {
+			hasWork, err := f.HasWork(ctx)
+			if err != nil {
+				return stats, err
+			}
+			if !hasWork {
+				break
+			}
+			time.Sleep(25 * time.Millisecond)
+			continue
+		}
+
+		select {
+		case <-ctx.Done():
+			return stats, ctx.Err()
+		case err := <-consumerErr:
+			return stats, err
+		case event := <-fetches:
+			fetching--
+			if !event.published {
+				if err := c.finishPipelineResult(ctx, f, admission, event.result, &stats); err != nil {
+					return stats, err
+				}
+				inFlight--
+				processed++
+			}
+		case parsedResult := <-parsed:
+			if err := c.finishPipelineResult(ctx, f, admission, parsedResult.result, &stats); err != nil {
+				parsedResult.complete <- err
+				return stats, err
+			}
+			parsedResult.complete <- nil
+			inFlight--
+			processed++
+		}
+	}
+	return stats, nil
+}
+
+func (c *Crawler) fetchMessage(done result) pipeline.FetchResult {
+	message := pipeline.FetchResult{
+		URL: done.page.URL, Host: done.host, Depth: done.item.depth,
+		Page: done.page, Body: done.body, DelayNanos: done.delay.Nanoseconds(), Retries: done.retries,
+	}
+	if done.err != nil {
+		message.Error = done.err.Error()
+		switch {
+		case errors.Is(done.err, errRobotsBlocked):
+			message.ErrorKind = "robots"
+		case errors.Is(done.err, errSSRFBlocked):
+			message.ErrorKind = "ssrf"
+		case errors.Is(done.err, errDNSFailure):
+			message.ErrorKind = "dns"
+		}
+	}
+	return message
+}
+
+func (c *Crawler) parseMessage(message pipeline.FetchResult) (result, error) {
+	u, err := url.Parse(message.URL)
+	if err != nil {
+		return result{}, err
+	}
+	done := result{item: item{url: u, depth: message.Depth}, page: message.Page, body: message.Body, host: message.Host, delay: time.Duration(message.DelayNanos), retries: message.Retries}
+	if message.Error != "" {
+		done.err = errors.New(message.Error)
+		switch message.ErrorKind {
+		case "robots":
+			done.err = fmt.Errorf("%w: %s", errRobotsBlocked, message.Error)
+		case "ssrf":
+			done.err = fmt.Errorf("%w: %s", errSSRFBlocked, message.Error)
+		case "dns":
+			done.err = fmt.Errorf("%w: %s", errDNSFailure, message.Error)
+		}
+		return done, nil
+	}
+	return c.parseFetched(done), nil
+}
+
+func (c *Crawler) finishPipelineResult(ctx context.Context, f *frontier.Frontier, admission URLAdmission, done result, stats *Stats) error {
+	if err := c.pages.SavePage(ctx, done.page); err != nil {
+		return err
+	}
+	if err := f.Ack(ctx, frontier.Job{URL: done.page.URL, Host: done.host, Item: fmt.Sprintf("%d|%s", done.item.depth, done.page.URL)}, done.err == nil, done.delay); err != nil {
+		return err
+	}
+	stats.Retries += done.retries
+	if done.err != nil {
+		stats.Failed++
+		if errors.Is(done.err, errRobotsBlocked) {
+			stats.RobotsBlocked++
+		}
+		if errors.Is(done.err, errSSRFBlocked) {
+			stats.SSRFBlocked++
+		}
+		if errors.Is(done.err, errDNSFailure) {
+			stats.DNSFailures++
+		}
+		c.log.Warn("fetch failed", "url", done.page.URL, "error", done.err)
+		return nil
+	}
+	stats.Fetched++
+	for _, link := range done.links {
+		if done.item.depth+1 > c.cfg.MaxDepth || stats.Discovered >= c.cfg.MaxPages {
+			break
+		}
+		added, err := admission.Enqueue(ctx, link.String(), done.item.depth+1)
+		if err != nil {
+			return err
+		}
+		if added {
+			stats.Discovered++
+		}
+	}
+	return nil
+}
