@@ -1,10 +1,12 @@
 services:
   nats:
     image: nats:2.10-alpine
-    command: ["-js", "-m", "8222"]
+    command: ["-c", "/etc/nats/nats.conf"]
     ports:
       - "4222:4222"
       - "8222:8222"
+    volumes:
+      - ./nats.conf:/etc/nats/nats.conf:ro
 
   redis:
     image: redis/redis-stack-server:7.4.0-v2
