@@ -158,6 +158,58 @@ func (f *Frontier) Enqueue(ctx context.Context, rawURL string, depth int) (bool,
 	return true, nil
 }
 
+func (f *Frontier) EnqueueRecrawl(ctx context.Context, rawURL string, depth int) (bool, error) {
+	u, _, err := validate(rawURL, depth, f.cfg)
+	if err != nil {
+		return false, nil
+	}
+	record := store.URLRecord{URL: u.String(), Depth: depth, Host: u.Host}
+	newRecord, err := f.urls.RecordURL(ctx, record)
+	if err != nil {
+		return false, err
+	}
+	if !newRecord {
+		if err := f.urls.MarkURL(ctx, record.URL, "queued"); err != nil {
+			return false, err
+		}
+	}
+	item := fmt.Sprintf("%d|%s", depth, record.URL)
+	enqueued, err := enqueueScript.Run(ctx, f.redis, []string{
+		f.key("hostq", record.Host), f.key("ready"),
+	}, f.cfg.QueueCapacity, depth*10, item, unixMilli(time.Now()), record.Host).Int()
+	if err != nil {
+		return false, fmt.Errorf("enqueue recrawl: %w", err)
+	}
+	if enqueued == 0 {
+		if err := f.urls.SavePendingURL(ctx, record); err != nil {
+			return false, err
+		}
+	}
+	return true, nil
+}
+
+func (f *Frontier) RequeueDueRecrawls(ctx context.Context, limit int) (int, error) {
+	recrawls, ok := f.urls.(store.RecrawlStore)
+	if !ok {
+		return 0, errors.New("URL store does not support recrawls")
+	}
+	records, err := recrawls.TakeDueRecrawls(ctx, limit)
+	if err != nil {
+		return 0, err
+	}
+	count := 0
+	for _, record := range records {
+		added, err := f.EnqueueRecrawl(ctx, record.URL, record.Depth)
+		if err != nil {
+			return count, err
+		}
+		if added {
+			count++
+		}
+	}
+	return count, nil
+}
+
 func (f *Frontier) Lease(ctx context.Context) (Job, bool, error) {
 	values, err := leaseScript.Run(ctx, f.redis, []string{f.key("ready"), f.key("inflight")}, unixMilli(time.Now()), f.cfg.LeaseTTL.Milliseconds(), f.key("hostq")+":").Result()
 	if err == redis.Nil {
