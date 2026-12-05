@@ -133,6 +133,16 @@ func TestRedisFrontierIntegration(t *testing.T) {
 	if err := frontier.Ack(ctx, secondJob, true, 0); err != nil {
 		t.Fatal(err)
 	}
+	if ok, err := frontier.EnqueueRecrawl(ctx, first, 0); err != nil || !ok {
+		t.Fatalf("enqueue recrawl: %v %v", ok, err)
+	}
+	recrawl, ok, err := frontier.Lease(ctx)
+	if err != nil || !ok || recrawl.URL != first {
+		t.Fatalf("lease recrawl: %+v %v %v", recrawl, ok, err)
+	}
+	if err := frontier.Ack(ctx, recrawl, true, 0); err != nil {
+		t.Fatal(err)
+	}
 
 	third := "https://example.com/third"
 	if ok, err := frontier.Enqueue(ctx, third, 0); err != nil || !ok {
