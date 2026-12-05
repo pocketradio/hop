@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/abhi/hop/internal/admission"
@@ -55,6 +57,7 @@ func main() {
 		fetchQueueCapacity = flag.Int("fetch-queue-capacity", 16, "maximum fetch results waiting for parsing")
 		metricsAddr        = flag.String("metrics-addr", "127.0.0.1:9090", "localhost address for metrics and pprof; empty disables")
 		recrawlAfter       = flag.Duration("recrawl-after", 0, "schedule pages older than this duration for recrawling")
+		stayAlive          = flag.Bool("stay-alive", false, "keep the worker process alive after the crawl is drained")
 	)
 	flag.Var(&seedURLs, "seed", "seed URL; repeat for multiple seeds")
 	flag.Parse()
@@ -72,7 +75,8 @@ func main() {
 	workerList := splitWorkers(*workers)
 	routing := cluster.NewRouting(*workerID, *shardCount, workerList)
 
-	ctx := context.Background()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 	db, err := store.OpenPostgres(ctx, *dsn)
 	if err != nil {
 		logger.Error("open postgres", "error", err)
@@ -185,6 +189,10 @@ func main() {
 		os.Exit(1)
 	}
 	logger.Info("crawl complete", "fetched", stats.Fetched, "failed", stats.Failed, "discovered", stats.Discovered, "duplicates", stats.Duplicates, "near_duplicates", stats.NearDuplicates)
+	if *stayAlive {
+		logger.Info("worker waiting for shutdown")
+		<-ctx.Done()
+	}
 }
 
 func defaultWorkerID() string {
