@@ -40,6 +40,9 @@ func main() {
 				if err == nil {
 					resp, err := client.Do(req)
 					if err == nil {
+						if !successfulStatus(resp.StatusCode) {
+							failures.Add(1)
+						}
 						_, _ = io.Copy(io.Discard, resp.Body)
 						resp.Body.Close()
 					}
@@ -66,4 +69,8 @@ func main() {
 		panic(err)
 	}
 	fmt.Printf("requests=%d failures=%d pages_per_second=%.2f output=%s\n", result.Requests, result.Failures, result.PagesPerSec, *output)
+}
+
+func successfulStatus(status int) bool {
+	return status >= http.StatusOK && status < http.StatusMultipleChoices
 }
