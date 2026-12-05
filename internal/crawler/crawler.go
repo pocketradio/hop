@@ -18,18 +18,20 @@ import (
 )
 
 type Config struct {
-	Concurrency     int // controls how many pages can be fetched at once. that many number of GORs launched. later this can be changed or add more worker pods
-	MaxPages        int
-	MaxDepth        int
-	MinDelay        time.Duration
-	Timeout         time.Duration
-	MaxBody         int64
-	UserAgent       string
-	RobotsTTL       time.Duration
-	DNSCacheTTL     time.Duration
-	MaxRetries      int
-	RetryBackoff    time.Duration
-	AllowPrivateIPs bool
+	Concurrency        int // controls how many pages can be fetched at once. that many number of GORs launched. later this can be changed or add more worker pods
+	ParserConcurrency  int
+	FetchQueueCapacity int
+	MaxPages           int
+	MaxDepth           int
+	MinDelay           time.Duration
+	Timeout            time.Duration
+	MaxBody            int64
+	UserAgent          string
+	RobotsTTL          time.Duration
+	DNSCacheTTL        time.Duration
+	MaxRetries         int
+	RetryBackoff       time.Duration
+	AllowPrivateIPs    bool
 }
 
 type Stats struct {
@@ -209,6 +211,11 @@ func nextReady(queue []item, readyAt map[string]time.Time, inFlight map[string]b
 }
 
 func (c *Crawler) process(ctx context.Context, job item, host string) result {
+	done := c.fetchPage(ctx, job, host)
+	return c.parseFetched(done)
+}
+
+func (c *Crawler) fetchPage(ctx context.Context, job item, host string) result {
 	when := time.Now()
 	page := store.Page{URL: job.url.String(), FetchedAt: when.Unix()}
 	allowed, err := c.robots.Allowed(ctx, job.url)
@@ -275,15 +282,24 @@ func (c *Crawler) process(ctx context.Context, job item, host string) result {
 	if !isHTML(page.ContentType) {
 		return result{item: job, page: page, when: when, host: host, delay: maxDuration(c.cfg.MinDelay, retryDelay), retries: retries}
 	}
-	doc, err := Parse(body, job.url)
-	if err != nil {
-		page.Err = err.Error()
-		return result{item: job, page: page, err: err, when: when, host: host, delay: maxDuration(c.cfg.MinDelay, retryDelay), retries: retries}
+	return result{item: job, page: page, body: body, when: when, host: host, delay: maxDuration(c.cfg.MinDelay, retryDelay), retries: retries}
+}
+
+func (c *Crawler) parseFetched(done result) result {
+	if done.err != nil || len(done.body) == 0 || !isHTML(done.page.ContentType) || done.page.Status == http.StatusNotModified {
+		return done
 	}
-	page.Title = doc.Title
-	page.TextLength = doc.TextLength
-	page.LinkCount = len(doc.Links)
-	return result{item: job, page: page, links: doc.Links, when: when, host: host, delay: maxDuration(c.cfg.MinDelay, retryDelay), retries: retries}
+	doc, err := Parse(done.body, done.item.url)
+	if err != nil {
+		done.page.Err = err.Error()
+		done.err = err
+		return done
+	}
+	done.page.Title = doc.Title
+	done.page.TextLength = doc.TextLength
+	done.page.LinkCount = len(doc.Links)
+	done.links = doc.Links
+	return done
 }
 
 func (c *Crawler) fetch(ctx context.Context, target *url.URL, headers http.Header) (*http.Response, int, time.Duration, error) {
