@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/abhi/hop/internal/dedupe"
+	"github.com/abhi/hop/internal/metrics"
 	"github.com/abhi/hop/internal/store"
 )
 
@@ -33,6 +34,7 @@ type Config struct {
 	MaxRetries         int
 	RetryBackoff       time.Duration
 	AllowPrivateIPs    bool
+	Metrics            *metrics.Metrics
 }
 
 type Stats struct {
@@ -48,9 +50,10 @@ type Stats struct {
 }
 
 type item struct {
-	url   *url.URL
-	depth int
-	seq   uint64
+	url     *url.URL
+	depth   int
+	seq     uint64
+	leaseID string
 }
 
 type result struct {
@@ -74,6 +77,7 @@ type Crawler struct {
 	robots     *robotsChecker
 	validators store.ValidatorStore
 	content    store.ContentStore
+	metrics    *metrics.Metrics
 }
 
 func New(cfg Config, pages store.PageStore, raw *store.FileStore, logger *slog.Logger) *Crawler {
@@ -98,7 +102,7 @@ func New(cfg Config, pages store.PageStore, raw *store.FileStore, logger *slog.L
 			return nil
 		},
 	}
-	c := &Crawler{cfg: cfg, pages: pages, raw: raw, log: logger, client: client}
+	c := &Crawler{cfg: cfg, pages: pages, raw: raw, log: logger, client: client, metrics: cfg.Metrics}
 	if validators, ok := pages.(store.ValidatorStore); ok {
 		c.validators = validators
 	}
@@ -311,6 +315,16 @@ func (c *Crawler) parseFetched(done result) result {
 	if done.err != nil || done.page.DuplicateOf != "" || done.page.NearDuplicateOf != "" || len(done.body) == 0 || !isHTML(done.page.ContentType) || done.page.Status == http.StatusNotModified {
 		return done
 	}
+	parseStart := time.Now()
+	if c.metrics != nil {
+		c.metrics.ActiveParsers.Inc()
+		defer c.metrics.ActiveParsers.Dec()
+	}
+	defer func() {
+		if c.metrics != nil {
+			c.metrics.ObserveParse(time.Since(parseStart))
+		}
+	}()
 	doc, err := Parse(done.body, done.item.url)
 	if err != nil {
 		done.page.Err = err.Error()
@@ -325,6 +339,10 @@ func (c *Crawler) parseFetched(done result) result {
 }
 
 func (c *Crawler) fetch(ctx context.Context, target *url.URL, headers http.Header) (*http.Response, int, time.Duration, error) {
+	if c.metrics != nil {
+		c.metrics.ActiveFetches.Inc()
+		defer c.metrics.ActiveFetches.Dec()
+	}
 	var lastDelay time.Duration
 	for attempt := 0; attempt <= c.cfg.MaxRetries; attempt++ {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, target.String(), nil)
@@ -337,7 +355,11 @@ func (c *Crawler) fetch(ctx context.Context, target *url.URL, headers http.Heade
 				req.Header.Add(key, value)
 			}
 		}
+		start := time.Now()
 		resp, err := c.client.Do(req)
+		if c.metrics != nil {
+			c.metrics.ObserveFetch(time.Since(start))
+		}
 		if err == nil && !retryableStatus(resp.StatusCode) {
 			return resp, attempt, lastDelay, nil
 		}
@@ -359,6 +381,31 @@ func (c *Crawler) fetch(ctx context.Context, target *url.URL, headers http.Heade
 		}
 	}
 	return nil, c.cfg.MaxRetries, lastDelay, errors.New("fetch retries exhausted")
+}
+
+func (c *Crawler) recordOutcome(done result) {
+	reason := ""
+	switch {
+	case errors.Is(done.err, errRobotsBlocked):
+		reason = "robots"
+	case errors.Is(done.err, errSSRFBlocked):
+		reason = "ssrf"
+	case errors.Is(done.err, errDNSFailure):
+		reason = "dns"
+	}
+	outcome := "fetched"
+	if done.err != nil {
+		outcome = "failed"
+	}
+	c.log.Info("url processed", "url_id", urlID(done.page.URL), "url", done.page.URL, "host", done.host, "lease_id", done.item.leaseID, "outcome", outcome)
+	if c.metrics != nil {
+		c.metrics.RecordOutcome(done.err, reason, done.retries, done.page.DuplicateOf != "", done.page.NearDuplicateOf != "")
+	}
+}
+
+func urlID(rawURL string) string {
+	hash := sha256.Sum256([]byte(rawURL))
+	return hex.EncodeToString(hash[:8])
 }
 
 func retryableStatus(status int) bool {
