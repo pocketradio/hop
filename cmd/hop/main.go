@@ -13,6 +13,7 @@ import (
 	"github.com/abhi/hop/internal/cluster"
 	"github.com/abhi/hop/internal/crawler"
 	"github.com/abhi/hop/internal/frontier"
+	"github.com/abhi/hop/internal/metrics"
 	"github.com/abhi/hop/internal/pipeline"
 	"github.com/abhi/hop/internal/store"
 	"github.com/nats-io/nats.go"
@@ -52,12 +53,14 @@ func main() {
 		shardCount         = flag.Int("shard-count", 32, "number of logical host shards")
 		parserConcurrency  = flag.Int("parser-concurrency", 2, "maximum concurrent parser workers")
 		fetchQueueCapacity = flag.Int("fetch-queue-capacity", 16, "maximum fetch results waiting for parsing")
+		metricsAddr        = flag.String("metrics-addr", "127.0.0.1:9090", "localhost address for metrics and pprof; empty disables")
 		recrawlAfter       = flag.Duration("recrawl-after", 0, "schedule pages older than this duration for recrawling")
 	)
 	flag.Var(&seedURLs, "seed", "seed URL; repeat for multiple seeds")
 	flag.Parse()
 
-	logger := slog.New(slog.NewTextHandler(os.Stdout, nil))
+	crawlID := fmt.Sprintf("%d", time.Now().UnixNano())
+	logger := slog.New(slog.NewTextHandler(os.Stdout, nil)).With("crawl_id", crawlID, "worker_id", *workerID, "shard_count", *shardCount)
 	if *dsn == "" || len(seedURLs) == 0 {
 		logger.Error("postgres-dsn and at least one seed are required")
 		os.Exit(2)
@@ -148,6 +151,11 @@ func main() {
 	}
 
 	raw := store.NewFileStore(*rawDir)
+	observability := metrics.New()
+	observabilityServer := startObservability(*metricsAddr, observability, logger)
+	if observabilityServer != nil {
+		defer observabilityServer.Close()
+	}
 	c := crawler.New(crawler.Config{
 		Concurrency:        *concurrency,
 		ParserConcurrency:  *parserConcurrency,
@@ -163,6 +171,7 @@ func main() {
 		MaxRetries:         *maxRetries,
 		RetryBackoff:       *retryBackoff,
 		AllowPrivateIPs:    *allowPrivateIPs,
+		Metrics:            observability,
 	}, db, raw, logger)
 
 	var stats crawler.Stats
