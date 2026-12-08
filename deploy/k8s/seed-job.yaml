@@ -1,0 +1,35 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: hop-seed
+  namespace: hop
+spec:
+  backoffLimit: 2
+  template:
+    metadata:
+      labels:
+        app: hop-seed
+    spec:
+      restartPolicy: Never
+      initContainers:
+        - name: wait-for-dependencies
+          image: busybox:1.36
+          command: ["sh", "-c", "until nc -z postgres 5432 && nc -z redis 6379 && nc -z nats 4222; do sleep 2; done"]
+      containers:
+        - name: seed
+          image: hop:dev
+          imagePullPolicy: IfNotPresent
+          args:
+            - -postgres-dsn=$(HOP_POSTGRES_DSN)
+            - -redis-addr=$(HOP_REDIS_ADDR)
+            - -nats-url=$(HOP_NATS_URL)
+            - -workers=$(HOP_WORKERS)
+            - -worker-id=hop-seed
+            - -seed=$(HOP_SEED_URL)
+            - -max-pages=2000
+            - -max-depth=100
+            - -min-delay=0
+            - -metrics-addr=
+          envFrom:
+            - secretRef: {name: hop-secrets}
+            - configMapRef: {name: hop-config}

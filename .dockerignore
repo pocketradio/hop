@@ -1,0 +1,9 @@
+.git
+.gitignore
+data
+evidence
+docs
+deploy
+README.md
+AGENTS.md
+*.md
