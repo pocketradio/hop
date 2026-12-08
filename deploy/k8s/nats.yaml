@@ -18,6 +18,8 @@ metadata:
   namespace: hop
 spec:
   replicas: 1
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       app: nats
@@ -29,9 +31,10 @@ spec:
       containers:
         - name: nats
           image: nats:2.10-alpine
-          args: ["-js", "-sd", "/data"]
+          args: ["-js", "-sd", "/data", "-m", "8222"]
           ports:
             - containerPort: 4222
+            - containerPort: 8222
           readinessProbe:
             tcpSocket: {port: 4222}
             periodSeconds: 5
