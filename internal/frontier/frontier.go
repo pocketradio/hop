@@ -134,9 +134,16 @@ func (f *Frontier) Enqueue(ctx context.Context, rawURL string, depth int) (bool,
 		return false, err
 	}
 	if !newRecord {
-		// An existing URL is already represented in the frontier or durable
-		// ledger. Re-enqueuing it here allows duplicate leases.
-		return false, nil
+		// A worker can crash after the durable insert but before Redis enqueue.
+		// Reconstruct that lost frontier entry when the durable record is still
+		// queued; fetched/failed records remain idempotent no-ops.
+		status, err := f.urls.URLStatus(ctx, record.URL)
+		if err != nil {
+			return false, err
+		}
+		if status != "queued" {
+			return false, nil
+		}
 	}
 
 	if newRecord {
