@@ -46,6 +46,11 @@ func (c *Crawler) RunWithPipeline(ctx context.Context, f *frontier.Frontier, adm
 	if _, err := f.RecoverExpired(ctx); err != nil {
 		return stats, err
 	}
+	recoveryEvery := c.cfg.LeaseRecoveryInterval
+	if recoveryEvery <= 0 {
+		recoveryEvery = 5 * time.Second
+	}
+	lastRecovery := time.Now()
 
 	fetchConcurrency := c.cfg.Concurrency
 	if fetchConcurrency < 1 {
@@ -102,8 +107,14 @@ func (c *Crawler) RunWithPipeline(ctx context.Context, f *frontier.Frontier, adm
 	fetching := 0
 	inFlight := 0
 	processed := 0
-	for processed < c.cfg.MaxPages {
-		for fetching < fetchConcurrency && inFlight < queueCapacity && processed+inFlight < c.cfg.MaxPages {
+	for c.cfg.KeepAlive || processed < c.cfg.MaxPages || inFlight > 0 {
+		if time.Since(lastRecovery) >= recoveryEvery {
+			if _, err := f.RecoverExpired(ctx); err != nil {
+				return stats, err
+			}
+			lastRecovery = time.Now()
+		}
+		for fetching < fetchConcurrency && inFlight < queueCapacity && (c.cfg.KeepAlive || processed+inFlight < c.cfg.MaxPages) {
 			job, ok, err := f.Lease(ctx)
 			if err != nil {
 				return stats, err

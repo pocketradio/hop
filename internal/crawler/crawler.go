@@ -21,24 +21,25 @@ import (
 )
 
 type Config struct {
-	RunID              string
-	Concurrency        int // controls how many pages can be fetched at once. that many number of GORs launched. later this can be changed or add more worker pods
-	ParserConcurrency  int
-	FetchQueueCapacity int
-	MaxPages           int
-	MaxDepth           int
-	MinDelay           time.Duration
-	Timeout            time.Duration
-	MaxBody            int64
-	UserAgent          string
-	RobotsTTL          time.Duration
-	DNSCacheTTL        time.Duration
-	MaxRetries         int
-	RetryBackoff       time.Duration
-	AllowPrivateIPs    bool
-	Metrics            *metrics.Metrics
-	WaitForWork        time.Duration
-	KeepAlive          bool
+	RunID                 string
+	Concurrency           int // controls how many pages can be fetched at once. that many number of GORs launched. later this can be changed or add more worker pods
+	ParserConcurrency     int
+	FetchQueueCapacity    int
+	MaxPages              int
+	MaxDepth              int
+	MinDelay              time.Duration
+	Timeout               time.Duration
+	MaxBody               int64
+	UserAgent             string
+	RobotsTTL             time.Duration
+	DNSCacheTTL           time.Duration
+	MaxRetries            int
+	RetryBackoff          time.Duration
+	AllowPrivateIPs       bool
+	Metrics               *metrics.Metrics
+	WaitForWork           time.Duration
+	KeepAlive             bool
+	LeaseRecoveryInterval time.Duration
 }
 
 type Stats struct {

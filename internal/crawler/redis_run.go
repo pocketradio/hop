@@ -42,11 +42,22 @@ func (c *Crawler) RunWithAdmission(ctx context.Context, f *frontier.Frontier, ad
 	if _, err := f.RecoverExpired(ctx); err != nil {
 		return stats, err
 	}
+	recoveryEvery := c.cfg.LeaseRecoveryInterval
+	if recoveryEvery <= 0 {
+		recoveryEvery = 5 * time.Second
+	}
+	lastRecovery := time.Now()
 	results := make(chan result, c.cfg.Concurrency)
 	active := 0
 	processed := 0
-	for processed < c.cfg.MaxPages {
-		for active < c.cfg.Concurrency && processed+active < c.cfg.MaxPages {
+	for c.cfg.KeepAlive || processed < c.cfg.MaxPages || active > 0 {
+		if time.Since(lastRecovery) >= recoveryEvery {
+			if _, err := f.RecoverExpired(ctx); err != nil {
+				return stats, err
+			}
+			lastRecovery = time.Now()
+		}
+		for active < c.cfg.Concurrency && (c.cfg.KeepAlive || processed+active < c.cfg.MaxPages) {
 			job, ok, err := f.Lease(ctx)
 			if err != nil {
 				return stats, err
