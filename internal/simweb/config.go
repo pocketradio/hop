@@ -6,18 +6,18 @@ import (
 )
 
 type Config struct {
-	HostCount       int
-	PagesPerHost    int
-	LinksPerPage    int
-	Latency         time.Duration
-	ErrorEvery      int
-	RedirectEvery   int
-	DisallowPrivate bool
-	TrapEvery       int
-	UniqueContent   int
+	HostCount         int
+	PagesPerHost      int
+	LinksPerPage      int
+	Latency           time.Duration
+	ErrorEvery        int
+	RedirectEvery     int
+	DisallowPrivate   bool
+	TrapEvery         int
+	UniqueContent     int
 	CompleteHostLinks bool
-	Domain          string
-	Port            int
+	Domain            string
+	Port              int
 }
 
 type Manifest struct {
