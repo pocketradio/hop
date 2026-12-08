@@ -24,6 +24,10 @@ type fetchEvent struct {
 	err       error
 }
 
+type deliveryState struct {
+	done chan error
+}
+
 func (c *Crawler) RunWithPipeline(ctx context.Context, f *frontier.Frontier, admission URLAdmission, stream *pipeline.JetStream, durable string, rawSeeds []string) (Stats, error) {
 	ctx = runctx.WithID(ctx, c.cfg.RunID)
 	stats := Stats{}
@@ -71,14 +75,18 @@ func (c *Crawler) RunWithPipeline(ctx context.Context, f *frontier.Frontier, adm
 	consumerErr := make(chan error, 1)
 	completed := sync.Map{}
 	go func() {
-		err := stream.Consume(runCtx, durable, parserConcurrency, func(ctx context.Context, message pipeline.FetchResult) error {
+		err := stream.Consume(runCtx, durable, parserConcurrency, func(ctx context.Context, message pipeline.FetchResult) (err error) {
 			key := deliveryKey(message.URL, message.LeaseID)
-			if _, loaded := completed.LoadOrStore(key, struct{}{}); loaded {
-				return nil
+			state := &deliveryState{done: make(chan error, 1)}
+			if existing, loaded := completed.LoadOrStore(key, state); loaded {
+				return <-existing.(*deliveryState).done
 			}
+			defer func() {
+				state.done <- err
+			}()
+			defer completed.Delete(key)
 			parsedResult, err := c.parseMessage(message)
 			if err != nil {
-				completed.Delete(key)
 				return err
 			}
 			completion := make(chan error, 1)
@@ -89,12 +97,8 @@ func (c *Crawler) RunWithPipeline(ctx context.Context, f *frontier.Frontier, adm
 			}
 			select {
 			case err := <-completion:
-				if err != nil {
-					completed.Delete(key)
-				}
 				return err
 			case <-ctx.Done():
-				completed.Delete(key)
 				return ctx.Err()
 			}
 		})
