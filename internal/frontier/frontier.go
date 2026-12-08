@@ -180,7 +180,11 @@ func (f *Frontier) Enqueue(ctx context.Context, rawURL string, depth int) (bool,
 			return false, err
 		}
 	}
-	return true, nil
+	// Re-enqueuing an already durable queued URL repairs Redis state, but it
+	// is not a new discovery. Callers use the boolean to account for their
+	// discovery budget; counting repairs there can stop a crawl before all
+	// unique URLs are admitted.
+	return newRecord, nil
 }
 
 func (f *Frontier) EnqueueRecrawl(ctx context.Context, rawURL string, depth int) (bool, error) {
